@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, rmSync, ftruncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { cropImage, decodePng, encodePng, type RgbaImage } from '../src/png.ts';
 import { WorkspaceStore, type UiState } from '../src/store.ts';
 import { parseCaptureConfig, profileFingerprint } from '../src/capture-config.ts';
+import { pixelDigest } from '../src/image-codec.ts';
 import { DEFAULT_RENDER_OPTIONS, PreviewUnavailableError, captureUiHistory, changedFiles, renderOptionsFor, type RenderOptions, normalizeProfiles, pickCropSources, selectStates, type CaptureProfile, type FrameRenderer, type RenderResult } from '../src/ui-capture.ts';
 import { LANDING_SET, componentSetHash, type InteractionStep } from '../src/ui-states.ts';
 
@@ -545,6 +547,135 @@ test('a component below the viewport is cropped from the document-scrolled shot,
     assert.ok([...Array(16).keys()].every((index) => [...crop.data.subarray(index * 4, index * 4 + 3)].join() === '255,0,0'), 'the crop is the red component only');
     assert.deepEqual(received, [{ fullPage: false, mask: [], readiness: { timeoutMs: 5000 } }], 'learned screens get the project-wide render options');
     assert.equal(store.listScreenFrames(store.listUiStates()[0]!.id)[0]!.render?.area, 'viewport');
+  } finally {
+    preview.server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A stand-in for Chromium's encoder: a valid WebP signature around a short summary of the PNG, always smaller.
+const fakeWebp = (png: Buffer) => Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBP'), Buffer.from(createHash('sha256').update(png).digest('hex').slice(0, 16))]);
+
+test('changed images are stored as WebP, identical pixels write nothing new, and a failed encode falls back to PNG', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-webp-'));
+  const preview = await previewServer();
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v1');
+    const store = new WorkspaceStore(root);
+    store.initialize();
+    let scene: Scene = { color: [255, 255, 255] };
+    const encoded: number[] = [];
+    let failEncode = false;
+    const renderer: FrameRenderer = {
+      ...fakeRenderer(() => scene, []),
+      async encodeWebp(pngs) {
+        if (failEncode) throw new Error('WebP encoding unavailable');
+        encoded.push(pngs.length);
+        return pngs.map(fakeWebp);
+      },
+    };
+    const options = { previewUrl: preview.url, appId: 'ui-test', profiles: [{ id: 'mobile', width: 20, height: 10 }], renderer };
+    const files = () => readdirSync(join(root, '.rewindry', 'visuals')).sort();
+    const first = store.snapshot('baseline')!;
+    await captureUiHistory(root, store, first, options);
+    const landing = store.listUiStates()[0]!;
+    const [frame] = store.listScreenFrames(landing.id);
+    assert.deepEqual([frame!.status, frame!.imageFormat], ['captured', 'webp']);
+    assert.equal(frame!.pixelDigest, pixelDigest(solid(20, 10, () => [255, 255, 255])));
+    assert.deepEqual(encoded, [2], 'the frame and its one crop are encoded in one batch');
+    assert.ok(files().every((name) => name.endsWith('.webp')));
+    const [crop] = store.listComponentVersions('src/App.tsx#App');
+    assert.deepEqual([crop!.imageFormat, store.visualFormat(crop!.cropDigest)], ['webp', 'webp']);
+
+    // Same pixels again: unchanged, pointing at the earlier WebP, with nothing encoded or written.
+    const before = files();
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v2');
+    await captureUiHistory(root, store, store.snapshot('unattributed_group')!, options);
+    const second = store.listScreenFrames(landing.id).at(-1)!;
+    assert.deepEqual([second.status, second.unchangedFrom, second.imageDigest, second.imageFormat], ['unchanged', first.id, frame!.imageDigest, 'webp']);
+    assert.deepEqual(store.listComponentVersions('src/App.tsx#App').at(-1)!.unchangedFrom, first.id);
+    assert.deepEqual(encoded, [2]);
+    assert.deepEqual(files(), before);
+
+    // A broken encoder never fails a frame: the PNG is stored instead.
+    failEncode = true;
+    scene = { color: [0, 128, 0] };
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v3');
+    const summary = await captureUiHistory(root, store, store.snapshot('unattributed_group')!, options);
+    assert.deepEqual([summary.captured, summary.failed], [1, 0]);
+    const fallback = store.listScreenFrames(landing.id).at(-1)!;
+    assert.deepEqual([fallback.status, fallback.imageFormat, store.visualFormat(fallback.imageDigest!)], ['captured', 'png', 'png']);
+    assert.equal(pixelDigest(decodePng(store.readVisual(fallback.imageDigest!))), fallback.pixelDigest);
+  } finally {
+    preview.server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('old PNG frames without a pixel digest get one, so identical new pixels are unchanged; other lanes are left alone', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-v3-png-'));
+  const preview = await previewServer();
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v1');
+    const store = new WorkspaceStore(root);
+    store.initialize();
+    const profile = { id: 'mobile', label: 'mobile', width: 20, height: 10, isMobile: false, hasTouch: false, deviceScaleFactor: 1 };
+    const lane = profileFingerprint(profile, 'viewport');
+    const white = encodePng(solid(20, 10, () => [255, 255, 255]));
+    const old = store.snapshot('baseline')!;
+    const landing = store.upsertUiState({ origin: 'configured', route: '/', path: [], componentSet: LANDING_SET });
+    // Written the way schema v3 wrote frames: a PNG blob and no pixel digest.
+    const oldDigest = store.writeVisual(white);
+    store.recordScreenFrame({ checkpointId: old.id, stateId: landing.id, profileId: 'mobile', profileFingerprint: lane, status: 'captured', captureMode: 'live', imageDigest: oldDigest });
+    const otherLane = store.upsertUiState({ origin: 'learned', route: '/other', path: [], componentSet: componentSetHash(['src/Other.tsx#Other']) });
+    store.recordScreenFrame({ checkpointId: old.id, stateId: otherLane.id, profileId: 'mobile', profileFingerprint: 'v3:mobile', status: 'captured', captureMode: 'live', imageDigest: oldDigest });
+
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v2');
+    const next = store.snapshot('unattributed_group')!;
+    const renderer = { ...fakeRenderer(() => ({ color: [255, 255, 255] }), []), encodeWebp: async (pngs: Buffer[]) => pngs.map(fakeWebp) };
+    await captureUiHistory(root, store, next, { previewUrl: preview.url, appId: 'ui-test', profiles: [profile], renderer, maxFrames: 1 });
+    const frames = store.listScreenFrames(landing.id);
+    assert.deepEqual(frames.map((frame) => [frame.status, frame.imageFormat, frame.unchangedFrom]), [['captured', 'png', undefined], ['unchanged', 'png', old.id]]);
+    assert.equal(frames[0]!.pixelDigest, pixelDigest(solid(20, 10, () => [255, 255, 255])), 'the old row was filled in');
+    assert.equal(store.listScreenFrames(otherLane.id)[0]!.pixelDigest, undefined, 'a frame in another lane is not touched');
+    assert.equal(store.ensurePixelDigests(landing.id, 'mobile', lane), 0, 'filling is done once');
+  } finally {
+    preview.server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the 256 MiB visual budget counts the encoded bytes that are actually stored', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-budget-'));
+  const preview = await previewServer();
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v1');
+    const store = new WorkspaceStore(root);
+    store.initialize();
+    const frame = encodePng(solid(20, 10, () => [10, 20, 30]));
+    const crop = encodePng(solid(20, 10, () => [10, 20, 30]));
+    const stored = fakeWebp(frame).length + fakeWebp(crop).length;
+    // Leave room for the two WebPs but not for the two PNGs.
+    mkdirSync(join(root, '.rewindry', 'visuals'), { recursive: true });
+    const filler = openSync(join(root, '.rewindry', 'visuals', `${'f'.repeat(64)}.webp`), 'w');
+    ftruncateSync(filler, 256 * 1024 * 1024 - stored);
+    closeSync(filler);
+    const renderer = (encode: boolean): FrameRenderer => ({
+      ...fakeRenderer(() => ({ color: [10, 20, 30] }), []), ...(encode ? { encodeWebp: async (pngs: Buffer[]) => pngs.map(fakeWebp) } : {}),
+    });
+    const options = { previewUrl: preview.url, appId: 'ui-test', profiles: [{ id: 'mobile', width: 20, height: 10 }] };
+    assert.ok(frame.length + crop.length > stored);
+
+    const withoutWebp = await captureUiHistory(root, store, store.snapshot('baseline')!, { ...options, renderer: renderer(false) });
+    assert.deepEqual([withoutWebp.captured, withoutWebp.failed], [0, 1], 'the PNGs do not fit');
+    const failed = store.listScreenFrames(store.listUiStates()[0]!.id)[0]!;
+    assert.deepEqual([failed.reasonCode, failed.reason], ['storage_full', 'Visual storage budget exceeded (256 MiB)']);
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v2');
+    const withWebp = await captureUiHistory(root, store, store.snapshot('unattributed_group')!, { ...options, renderer: renderer(true) });
+    assert.deepEqual([withWebp.captured, withWebp.failed], [1, 0], 'the smaller WebPs do');
   } finally {
     preview.server.close();
     rmSync(root, { recursive: true, force: true });

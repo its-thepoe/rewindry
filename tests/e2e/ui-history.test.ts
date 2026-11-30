@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { ViewerServer } from '../../src/api.ts';
-import { decodePng } from '../../src/png.ts';
+import { assertColor, decodeVisual, pixel } from './images.ts';
 import { RewindryRuntime } from '../../src/runtime.ts';
 import { LANDING_SET } from '../../src/ui-states.ts';
 
@@ -119,15 +119,14 @@ test('a dialog learned once keeps its own per-breakpoint history after the brows
     // Crops are the dialog itself, in device pixels (all default profiles are DPR 1), with the edited background.
     const mobile = runtime.store.listComponentVersions(DIALOG, 'mobile').find((version) => version.stateId === dialogState.id && !version.unchangedFrom)!;
     const desktop = runtime.store.listComponentVersions(DIALOG, 'desktop').find((version) => version.stateId === dialogState.id && !version.unchangedFrom)!;
-    const mobileCrop = decodePng(runtime.store.readVisual(mobile.cropDigest));
-    const desktopCrop = decodePng(runtime.store.readVisual(desktop.cropDigest));
+    const mobileCrop = await decodeVisual(runtime.store.readVisual(mobile.cropDigest));
+    const desktopCrop = await decodeVisual(runtime.store.readVisual(desktop.cropDigest));
     assert.deepEqual([mobileCrop.width, mobileCrop.height], [Math.round(mobile.box.width), Math.round(mobile.box.height)]);
     assert.deepEqual([desktopCrop.width, desktopCrop.height], [Math.round(desktop.box.width), Math.round(desktop.box.height)]);
-    const pixel = (image: ReturnType<typeof decodePng>, x: number, y: number) => [...image.data.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 3)];
-    assert.deepEqual(pixel(desktopCrop, 8, desktopCrop.height - 4), [0xfd, 0xe6, 0x8a]);
+    assertColor(pixel(desktopCrop, 8, desktopCrop.height - 4), [0xfd, 0xe6, 0x8a], 'dialog background');
     for (const [profile, width] of [['mobile', 390], ['tablet', 768], ['desktop', 1440]] as const) {
       const [first] = runtime.store.listScreenFrames(dialogState.id, profile);
-      assert.equal(decodePng(runtime.store.readVisual(first!.imageDigest!)).width, width, `${profile} frames render at ${width} CSS px × 1`);
+      assert.equal((await decodeVisual(runtime.store.readVisual(first!.imageDigest!))).width, width, `${profile} frames render at ${width} CSS px × 1`);
       assert.deepEqual([first!.render?.width, first!.render?.dpr, first!.render?.area], [width, 1, 'viewport']);
       assert.match(first!.render?.browser ?? '', /^chromium \d+/);
       assert.match(first!.profileFingerprint, /^[a-f0-9]{16}$/);

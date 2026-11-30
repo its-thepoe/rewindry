@@ -342,6 +342,23 @@ test('screen history API is authenticated, GET-only and serves only referenced v
     assert.equal(image.headers.get('content-type'), 'image/png');
     assert.equal(await image.text(), 'crop-b');
     assert.equal((await get(`/api/visuals/${stray}.png`)).status, 404, 'an unreferenced file in visuals/ is never served');
+    assert.equal(image.headers.get('cache-control'), 'private, max-age=31536000, immutable', 'content-addressed images are cached');
+
+    // WebP frames are served as WebP, under their own extension only; unreferenced WebP files are never served.
+    const webpBytes = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPfake')]);
+    const frameW = store.writeVisual(webpBytes, 'webp');
+    const strayW = store.writeVisual(Buffer.concat([webpBytes, Buffer.from('stray')]), 'webp');
+    store.recordScreenFrame({ checkpointId: second.id, stateId: dialog.id, profileId: 'tablet', profileFingerprint: '0123456789abcdef', status: 'captured',
+      captureMode: 'live', imageDigest: frameW, imageFormat: 'webp' });
+    const tablet = await (await get(`/api/history/frames?state=${dialog.id}&profile=tablet`)).json() as { frames: { imageUrl: string }[] };
+    assert.deepEqual(tablet.frames.map((frame) => frame.imageUrl), [`/api/visuals/${frameW}.webp`]);
+    const webp = await get(`/api/visuals/${frameW}.webp`);
+    assert.deepEqual([webp.status, webp.headers.get('content-type')], [200, 'image/webp']);
+    assert.deepEqual(Buffer.from(await webp.arrayBuffer()), webpBytes);
+    assert.equal((await get(`/api/visuals/${frameW}.png`)).status, 404, 'a WebP is not served under .png');
+    assert.equal((await get(`/api/visuals/${cropB}.webp`)).status, 404, 'a PNG is not served under .webp');
+    assert.equal((await get(`/api/visuals/${strayW}.webp`)).status, 404, 'an unreferenced WebP is never served');
+    assert.equal((await get(`/api/visuals/..%2F${frameW}.webp`)).status, 404);
     assert.equal((await get('/api/visuals/../index.sqlite')).status, 404);
     for (const path of ['/api/history/frames?state=not-a-state', `/api/history/frames?state=${dialog.id}&profile=Mobile!`,
       `/api/history/components?key=${'x'.repeat(513)}`, '/api/history/components', `/api/history/components?key=a%23B&state=bad`]) {

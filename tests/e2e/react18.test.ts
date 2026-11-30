@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { decodePng } from '../../src/png.ts';
+import { decodeVisual } from './images.ts';
 import { captureUiHistory } from '../../src/ui-capture.ts';
 import { startAttributionApp } from './attribution-app.ts';
 
@@ -39,7 +39,7 @@ test('React 18 pages attribute components through _debugSource with project-rela
     assert.deepEqual(app.store.listComponentVersions(cellKey, 'mobile')
       .filter((version) => version.stateId === dialogState.id).map((version) => version.occurrence), [0, 1, 2]);
     const [crop] = app.store.listComponentVersions('src/attribution/ItemDialog.tsx#ItemDialog', 'mobile');
-    const image = decodePng(app.store.readVisual(crop!.cropDigest));
+    const image = await decodeVisual(app.store.readVisual(crop!.cropDigest));
     assert.ok(Math.abs(image.width - crop!.box.width * 2) <= 1, 'the portaled dialog is cropped whole');
   } finally {
     await app.close();

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { Browser, Page } from 'playwright';
 import { identity, localPreview, previewUsage } from './capture.ts';
 import { collectComponentMap, type ComponentInstance } from './component-map.ts';
+import { ENCODE_WEBP_SCRIPT, WEBP_QUALITY, pixelDigest, smallerEncoding, type ImageFormat } from './image-codec.ts';
 import { cropImage, decodePng, encodePng } from './png.ts';
 import { profileFingerprint, resolveCaptureSettings, resolveUserAgent, type CaptureArea, type CaptureConfig, type CaptureProfile, type DeclaredScreen } from './capture-config.ts';
 import { type Checkpoint, type ReasonCode, type RenderInfo, type ComponentVersionInput, type UiState, type WorkspaceStore } from './store.ts';
@@ -29,6 +30,8 @@ export type RenderResult =
   | { status: 'captured'; png: Buffer; components: ComponentInstance[]; shots?: RenderShot[] }
   | { status: 'path_broken' | 'failed'; reason: string; reasonCode?: ReasonCode };
 export type FrameRenderer = {
+  // Encodes PNGs as WebP in the capture browser, in order. Optional: without it, or if it fails, PNG is stored.
+  encodeWebp?(pngs: Buffer[], quality: number): Promise<Buffer[]>;
   render(url: string, profile: CaptureProfile, path: InteractionStep[], options?: RenderOptions): Promise<RenderResult>;
   close(): Promise<void>;
   // Recorded with each frame (not part of the lane), so a renderer upgrade can be pointed out later.
@@ -196,6 +199,7 @@ async function renderUiHistory(root: string, store: WorkspaceStore, checkpoint: 
     width: profile.width, height: profile.height, dpr: profile.deviceScaleFactor, isMobile: profile.isMobile, hasTouch: profile.hasTouch, area,
     ...(renderer.browserVersion ? { browser: renderer.browserVersion } : {}), platform: `${process.platform}-${process.arch}`,
   });
+  const brokenStates = new Set<string>();
   try {
     for (const state of selected) {
       // A stored route that leaves the preview origin fails only its own frames, not the whole checkpoint.
@@ -208,81 +212,96 @@ async function renderUiHistory(root: string, store: WorkspaceStore, checkpoint: 
           : { status: 'failed', reason: 'Screen route is not on the preview origin' } });
       }
     }
-  } finally {
-    if (!options.renderer) await renderer.close();
-  }
 
-  // Nothing is published if the source or the dev server moved underneath the renders.
-  const after = await identity(base, options.identityPath).catch(() => {
-    throw new PreviewUnavailableError(`Dev server stopped answering at ${base.origin} during capture`);
-  });
-  if (after.serverId !== before.serverId || after.generation !== before.generation || sourceDigest() !== checkpoint.digest) {
-    throw new Error('Source moved during capture');
-  }
-
-  const previews = join(root, '.rewindry', 'previews');
-  const sourceRoot = realpathSync(options.sourceRoot ?? root);
-  const relativeComponents = (components: ComponentInstance[]) => components.flatMap((instance) => {
-    const key = projectRelativeKey(instance.key, sourceRoot);
-    return key ? [{ ...instance, key, file: key.slice(0, key.lastIndexOf('#')) }] : [];
-  });
-  let usedBytes = store.visualStorageBytes() + (existsSync(previews) ? previewUsage(previews) : 0);
-  const brokenStates = new Set<string>();
-  for (const { state, profile, result } of renders) {
-    const lane = laneOf(profile);
-    const frame = { checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, profileFingerprint: lane, captureMode, render: renderInfo(profile) };
-    if (result.status !== 'captured') {
-      store.recordScreenFrame({ ...frame, status: result.status, reason: result.reason,
-        reasonCode: result.reasonCode ?? (result.status === 'path_broken' ? 'click_path_failed' : 'other') });
-      if (result.status === 'path_broken') brokenStates.add(state.id);
-      summary[result.status === 'path_broken' ? 'pathBroken' : 'failed']++;
-      continue;
+    // Nothing is published if the source or the dev server moved underneath the renders.
+    const after = await identity(base, options.identityPath).catch(() => {
+      throw new PreviewUnavailableError(`Dev server stopped answering at ${base.origin} during capture`);
+    });
+    if (after.serverId !== before.serverId || after.generation !== before.generation || sourceDigest() !== checkpoint.digest) {
+      throw new Error('Source moved during capture');
     }
-    try {
-      if (result.png.length > MAX_IMAGE_BYTES) throw new Error('Screen image exceeds 4 MiB');
-      const imageDigest = sha256(result.png);
-      const previous = store.previousFrameImage(checkpoint.id, state.id, profile.id, lane);
-      const unchanged = previous?.imageDigest === imageDigest;
-      const pending = new Map<string, Buffer>();
-      if (!unchanged) pending.set(imageDigest, result.png);
 
-      const scale = profile.deviceScaleFactor;
-      const shots = [{ png: result.png, components: result.components, offsetY: 0 }, ...(result.shots ?? []).slice(0, MAX_SCROLL_SHOTS)]
-        .map((shot) => ({ image: decodePng(shot.png), components: relativeComponents(shot.components), offsetY: shot.offsetY ?? 0 }));
-      const previousCrops = store.previousComponentCrops(checkpoint.id, state.id, profile.id, lane);
-      const components: ComponentVersionInput[] = [];
-      for (const instance of pickCropSources(shots, scale).slice(0, MAX_COMPONENTS_PER_FRAME)) {
-        const source = shots[instance.shot]!;
-        const crop = cropImage(source.image, {
-          x: instance.box.x * scale, y: (instance.box.y - source.offsetY) * scale, width: instance.box.width * scale, height: instance.box.height * scale,
-        });
-        if (!crop) continue;
-        const bytes = encodePng(crop);
-        const cropDigest = sha256(bytes);
-        const prior = previousCrops.get(`${instance.key}@${instance.occurrence}`);
-        const same = prior?.cropDigest === cropDigest;
-        if (!same) pending.set(cropDigest, bytes);
-        components.push({
-          componentKey: instance.key, occurrence: instance.occurrence, cropDigest, box: instance.box,
-          ...(same ? { unchangedFrom: prior!.unchangedFrom ?? prior!.checkpointId } : {}),
-        });
+    const previews = join(root, '.rewindry', 'previews');
+    const sourceRoot = realpathSync(options.sourceRoot ?? root);
+    const relativeComponents = (components: ComponentInstance[]) => components.flatMap((instance) => {
+      const key = projectRelativeKey(instance.key, sourceRoot);
+      return key ? [{ ...instance, key, file: key.slice(0, key.lastIndexOf('#')) }] : [];
+    });
+    let usedBytes = store.visualStorageBytes() + (existsSync(previews) ? previewUsage(previews) : 0);
+    for (const { state, profile, result } of renders) {
+      const lane = laneOf(profile);
+      const frame = { checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, profileFingerprint: lane, captureMode, render: renderInfo(profile) };
+      if (result.status !== 'captured') {
+        store.recordScreenFrame({ ...frame, status: result.status, reason: result.reason,
+          reasonCode: result.reasonCode ?? (result.status === 'path_broken' ? 'click_path_failed' : 'other') });
+        if (result.status === 'path_broken') brokenStates.add(state.id);
+        summary[result.status === 'path_broken' ? 'pathBroken' : 'failed']++;
+        continue;
       }
-      const newBytes = [...pending.values()].reduce((total, bytes) => total + bytes.length, 0);
-      if (usedBytes + newBytes > MAX_VISUAL_BYTES) throw new Error('Visual storage budget exceeded (256 MiB)');
-      for (const bytes of pending.values()) store.writeVisual(bytes);
-      usedBytes += newBytes;
-      store.recordScreenFrame({
-        ...frame, status: unchanged ? 'unchanged' : 'captured', imageDigest, imageFormat: 'png', components,
-        ...(unchanged ? { unchangedFrom: previous!.unchangedFrom ?? previous!.checkpointId } : {}),
-      });
-      // A state's component list describes the app as it is now; old replays must not rewrite it.
-      if (captureMode === 'live') store.updateUiStateComponents(state.id, [...new Set(shots[0]!.components.map((item) => item.key))].sort());
-      summary[unchanged ? 'unchanged' : 'captured']++;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      store.recordScreenFrame({ ...frame, status: 'failed', reason, reasonCode: /storage budget/.test(reason) ? 'storage_full' : 'other' });
-      summary.failed++;
+      try {
+        const scale = profile.deviceScaleFactor;
+        const shots = [{ png: result.png, components: result.components, offsetY: 0 }, ...(result.shots ?? []).slice(0, MAX_SCROLL_SHOTS)]
+          .map((shot) => ({ image: decodePng(shot.png), components: relativeComponents(shot.components), offsetY: shot.offsetY ?? 0 }));
+        // Unchanged means the same pixels in the same lane, whatever format either image was stored in.
+        const framePixels = pixelDigest(shots[0]!.image);
+        const previous = store.previousFrameImage(checkpoint.id, state.id, profile.id, lane);
+        const unchanged = previous !== undefined && previous.pixelDigest === framePixels;
+        // Only changed images are encoded and written; each entry fills in its digest once stored.
+        const pending: { png: Buffer; frame: boolean; stored?: { digest: string; format: ImageFormat } }[] = [];
+        const framePending: (typeof pending)[number] | undefined = unchanged ? undefined : { png: result.png, frame: true };
+        if (framePending) pending.push(framePending);
+
+        const previousCrops = store.previousComponentCrops(checkpoint.id, state.id, profile.id, lane);
+        const crops: { component: Omit<ComponentVersionInput, 'cropDigest'> & { cropDigest?: string }; pending?: (typeof pending)[number] }[] = [];
+        for (const instance of pickCropSources(shots, scale).slice(0, MAX_COMPONENTS_PER_FRAME)) {
+          const source = shots[instance.shot]!;
+          const crop = cropImage(source.image, {
+            x: instance.box.x * scale, y: (instance.box.y - source.offsetY) * scale, width: instance.box.width * scale, height: instance.box.height * scale,
+          });
+          if (!crop) continue;
+          const cropPixels = pixelDigest(crop);
+          const prior = previousCrops.get(`${instance.key}@${instance.occurrence}`);
+          const component = { componentKey: instance.key, occurrence: instance.occurrence, box: instance.box, pixelDigest: cropPixels };
+          if (prior && prior.pixelDigest === cropPixels) {
+            crops.push({ component: { ...component, cropDigest: prior.cropDigest, imageFormat: prior.imageFormat, unchangedFrom: prior.unchangedFrom ?? prior.checkpointId } });
+          } else {
+            const entry = { png: encodePng(crop), frame: false };
+            pending.push(entry);
+            crops.push({ component, pending: entry });
+          }
+        }
+
+        // One batched encode per frame. A failed encode stores PNG: encoding never fails a frame.
+        const webps = pending.length && renderer.encodeWebp
+          ? await renderer.encodeWebp(pending.map((entry) => entry.png), WEBP_QUALITY).catch(() => undefined) : undefined;
+        const encoded = pending.map((entry, index) => ({ entry, ...smallerEncoding(entry.png, webps?.[index]) }));
+        if (framePending && encoded.find((item) => item.entry === framePending)!.bytes.length > MAX_IMAGE_BYTES) throw new Error('Screen image exceeds 4 MiB');
+        const newBytes = encoded.reduce((total, item) => total + item.bytes.length, 0);
+        if (usedBytes + newBytes > MAX_VISUAL_BYTES) throw new Error('Visual storage budget exceeded (256 MiB)');
+        for (const item of encoded) item.entry.stored = { digest: store.writeVisual(item.bytes, item.format), format: item.format };
+        usedBytes += newBytes;
+
+        const components: ComponentVersionInput[] = crops.map(({ component, pending: entry }) => entry
+          ? { ...component, cropDigest: entry.stored!.digest, imageFormat: entry.stored!.format }
+          : component as ComponentVersionInput);
+        store.recordScreenFrame({
+          ...frame, status: unchanged ? 'unchanged' : 'captured', pixelDigest: framePixels, components,
+          ...(unchanged
+            ? { imageDigest: previous!.imageDigest, imageFormat: previous!.imageFormat, unchangedFrom: previous!.unchangedFrom ?? previous!.checkpointId }
+            : { imageDigest: framePending!.stored!.digest, imageFormat: framePending!.stored!.format }),
+        });
+        // A state's component list describes the app as it is now; old replays must not rewrite it.
+        if (captureMode === 'live') store.updateUiStateComponents(state.id, [...new Set(shots[0]!.components.map((item) => item.key))].sort());
+        summary[unchanged ? 'unchanged' : 'captured']++;
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        store.recordScreenFrame({ ...frame, status: 'failed', reason, reasonCode: /storage budget/.test(reason) ? 'storage_full' : 'other' });
+        summary.failed++;
+      }
     }
+  } finally {
+    // The browser stays open until frames are recorded: it also encodes them.
+    if (!options.renderer) await renderer.close();
   }
   // Checkpoints are not always rendered in order (backfill runs after live capture), so each rendered series is
   // relinked: an image identical to the one before it in checkpoint order counts as unchanged.
@@ -414,8 +433,17 @@ async function scrollShots(page: Page, settings: ShotSettings & { fullPage: bool
 export async function createFrameRenderer(): Promise<FrameRenderer> {
   const { chromium, devices } = await import('playwright');
   const browser: Browser = await chromium.launch({ headless: true });
+  // One long-lived blank page encodes every image, so no page is opened per image.
+  let encoder: Promise<Page> | undefined;
   return {
     browserVersion: `chromium ${browser.version()}`,
+    async encodeWebp(pngs, quality) {
+      encoder ??= browser.newPage().then(async (page) => { await page.goto('about:blank'); return page; });
+      const page = await encoder;
+      const out = await page.evaluate(`(${ENCODE_WEBP_SCRIPT})(${JSON.stringify({ pngs: pngs.map((png) => png.toString('base64')), quality })})`) as string[];
+      if (!Array.isArray(out) || out.length !== pngs.length) throw new Error('WebP encoding returned the wrong number of images');
+      return out.map((text) => Buffer.from(text, 'base64'));
+    },
     async render(url, profile, path, options = DEFAULT_RENDER_OPTIONS) {
       let userAgent: string | undefined;
       try {

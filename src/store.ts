@@ -20,6 +20,8 @@ import { basename, dirname, isAbsolute, join, matchesGlob, relative, sep } from 
 import { migrateCheckpointFiles } from "./migration-002-checkpoint-files.ts";
 import { migrateUiHistory } from "./migration-003-ui-history.ts";
 import { migrateCaptureLanes } from "./migration-004-capture-lanes.ts";
+import { pixelDigest } from "./image-codec.ts";
+import { decodePng } from "./png.ts";
 
 export type CheckpointKind = "baseline" | "agent_turn" | "unattributed_group";
 export type CheckpointFile = { path: string; digest: string; size: number };
@@ -560,6 +562,8 @@ export class WorkspaceStore {
   // Only one lane (profile fingerprint) is walked: frames from other profile settings are not iterations of it.
   relinkScreenHistory(stateId: string, profileId: string, profileFingerprint: string): number {
     const db = this.database();
+    // Old PNG rows get their pixel digest first, outside the write transaction below (decoding can be slow).
+    this.ensurePixelDigests(stateId, profileId, profileFingerprint);
     let updated = 0;
     const relink = <T extends { checkpointId: string; digest: string; unchangedFrom: string | null }>(rows: T[], write: (row: T, from: string | null) => void, series: (row: T) => string) => {
       const runs = new Map<string, { digest: string; start: string }>();
@@ -577,14 +581,15 @@ export class WorkspaceStore {
     db.exec("BEGIN IMMEDIATE");
     try {
       const frames = db.prepare(`
-        SELECT screen_frames.checkpoint_id AS checkpointId, image_digest AS digest, unchanged_from AS unchangedFrom FROM screen_frames
+        SELECT screen_frames.checkpoint_id AS checkpointId, coalesce(pixel_digest, 'blob:' || image_digest) AS digest, unchanged_from AS unchangedFrom FROM screen_frames
         JOIN checkpoints ON checkpoints.id = screen_frames.checkpoint_id
         WHERE state_id = ? AND profile_id = ? AND profile_fingerprint = ? AND image_digest IS NOT NULL ORDER BY checkpoints.rowid`)
         .all(stateId, profileId, profileFingerprint) as { checkpointId: string; digest: string; unchangedFrom: string | null }[];
       const frameUpdate = db.prepare("UPDATE screen_frames SET status = ?, unchanged_from = ? WHERE checkpoint_id = ? AND state_id = ? AND profile_id = ?");
       relink(frames, (row, from) => frameUpdate.run(from ? "unchanged" : "captured", from, row.checkpointId, stateId, profileId), () => "frame");
       const versions = db.prepare(`
-        SELECT component_versions.checkpoint_id AS checkpointId, component_key AS componentKey, occurrence, crop_digest AS digest,
+        SELECT component_versions.checkpoint_id AS checkpointId, component_key AS componentKey, occurrence,
+          coalesce(component_versions.pixel_digest, 'blob:' || crop_digest) AS digest,
           component_versions.unchanged_from AS unchangedFrom FROM component_versions
         JOIN checkpoints ON checkpoints.id = component_versions.checkpoint_id
         JOIN screen_frames ON screen_frames.checkpoint_id = component_versions.checkpoint_id
@@ -606,17 +611,18 @@ export class WorkspaceStore {
 
   // The latest frame with an image in the same lane from a checkpoint before the given one, for deduplication.
   previousFrameImage(checkpointId: string, stateId: string, profileId: string, profileFingerprint: string):
-    { checkpointId: string; imageDigest: string; pixelDigest?: string; unchangedFrom?: string } | undefined {
+    { checkpointId: string; imageDigest: string; imageFormat: ImageFormat; pixelDigest?: string; unchangedFrom?: string } | undefined {
+    this.ensurePixelDigests(stateId, profileId, profileFingerprint);
     const row = this.database().prepare(`
-      SELECT screen_frames.checkpoint_id, image_digest, pixel_digest, unchanged_from FROM screen_frames
+      SELECT screen_frames.checkpoint_id, image_digest, image_format, pixel_digest, unchanged_from FROM screen_frames
       JOIN checkpoints ON checkpoints.id = screen_frames.checkpoint_id
       WHERE state_id = ? AND profile_id = ? AND profile_fingerprint = ? AND image_digest IS NOT NULL
         AND checkpoints.rowid < (SELECT rowid FROM checkpoints WHERE id = ?)
       ORDER BY checkpoints.rowid DESC LIMIT 1
     `).get(stateId, profileId, profileFingerprint, checkpointId) as
-      { checkpoint_id: string; image_digest: string; pixel_digest: string | null; unchanged_from: string | null } | undefined;
+      { checkpoint_id: string; image_digest: string; image_format: ImageFormat; pixel_digest: string | null; unchanged_from: string | null } | undefined;
     return row ? {
-      checkpointId: row.checkpoint_id, imageDigest: row.image_digest,
+      checkpointId: row.checkpoint_id, imageDigest: row.image_digest, imageFormat: row.image_format,
       ...(row.pixel_digest ? { pixelDigest: row.pixel_digest } : {}),
       ...(row.unchanged_from ? { unchangedFrom: row.unchanged_from } : {}),
     } : undefined;
@@ -624,23 +630,68 @@ export class WorkspaceStore {
 
   // The latest version of each component instance in a state/profile lane before the given checkpoint.
   previousComponentCrops(checkpointId: string, stateId: string, profileId: string, profileFingerprint: string):
-    Map<string, { checkpointId: string; cropDigest: string; unchangedFrom?: string }> {
+    Map<string, { checkpointId: string; cropDigest: string; imageFormat: ImageFormat; pixelDigest?: string; unchangedFrom?: string }> {
+    this.ensurePixelDigests(stateId, profileId, profileFingerprint);
     const rows = this.database().prepare(`
-      SELECT component_versions.checkpoint_id, component_key, occurrence, crop_digest, component_versions.unchanged_from FROM component_versions
+      SELECT component_versions.checkpoint_id, component_key, occurrence, crop_digest, component_versions.image_format,
+        component_versions.pixel_digest, component_versions.unchanged_from FROM component_versions
       JOIN checkpoints ON checkpoints.id = component_versions.checkpoint_id
       JOIN screen_frames ON screen_frames.checkpoint_id = component_versions.checkpoint_id
         AND screen_frames.state_id = component_versions.state_id AND screen_frames.profile_id = component_versions.profile_id
       WHERE component_versions.state_id = ? AND component_versions.profile_id = ? AND screen_frames.profile_fingerprint = ?
         AND checkpoints.rowid < (SELECT rowid FROM checkpoints WHERE id = ?)
       ORDER BY checkpoints.rowid
-    `).all(stateId, profileId, profileFingerprint, checkpointId) as { checkpoint_id: string; component_key: string; occurrence: number; crop_digest: string; unchanged_from: string | null }[];
-    const latest = new Map<string, { checkpointId: string; cropDigest: string; unchangedFrom?: string }>();
+    `).all(stateId, profileId, profileFingerprint, checkpointId) as {
+      checkpoint_id: string; component_key: string; occurrence: number; crop_digest: string; image_format: ImageFormat;
+      pixel_digest: string | null; unchanged_from: string | null;
+    }[];
+    const latest = new Map<string, { checkpointId: string; cropDigest: string; imageFormat: ImageFormat; pixelDigest?: string; unchangedFrom?: string }>();
     for (const row of rows) {
       latest.set(`${row.component_key}@${row.occurrence}`, {
-        checkpointId: row.checkpoint_id, cropDigest: row.crop_digest, ...(row.unchanged_from ? { unchangedFrom: row.unchanged_from } : {}),
+        checkpointId: row.checkpoint_id, cropDigest: row.crop_digest, imageFormat: row.image_format,
+        ...(row.pixel_digest ? { pixelDigest: row.pixel_digest } : {}),
+        ...(row.unchanged_from ? { unchangedFrom: row.unchanged_from } : {}),
       });
     }
     return latest;
+  }
+
+  // Frames and crops written before pixel digests (schema v3) have only a PNG blob digest. This decodes each such
+  // PNG once and stores its pixel digest, so new captures dedup against old ones by pixels. Reads that write are
+  // kept here. Each update is a single statement (no long transaction against the Vite plugin's writes). An image
+  // that cannot be decoded keeps a null digest and is compared by its blob digest instead.
+  ensurePixelDigests(stateId: string, profileId: string, profileFingerprint: string): number {
+    const db = this.database();
+    const frames = db.prepare(`SELECT checkpoint_id, image_digest FROM screen_frames WHERE state_id = ? AND profile_id = ?
+      AND profile_fingerprint = ? AND image_digest IS NOT NULL AND pixel_digest IS NULL`).all(stateId, profileId, profileFingerprint) as
+      { checkpoint_id: string; image_digest: string }[];
+    const crops = db.prepare(`SELECT component_versions.checkpoint_id, component_key, occurrence, crop_digest FROM component_versions
+      JOIN screen_frames ON screen_frames.checkpoint_id = component_versions.checkpoint_id
+        AND screen_frames.state_id = component_versions.state_id AND screen_frames.profile_id = component_versions.profile_id
+      WHERE component_versions.state_id = ? AND component_versions.profile_id = ? AND screen_frames.profile_fingerprint = ?
+        AND component_versions.pixel_digest IS NULL`).all(stateId, profileId, profileFingerprint) as
+      { checkpoint_id: string; component_key: string; occurrence: number; crop_digest: string }[];
+    if (!frames.length && !crops.length) return 0;
+    const decoded = new Map<string, string | null>();
+    const digestOf = (blob: string) => {
+      if (!decoded.has(blob)) {
+        try { decoded.set(blob, pixelDigest(decodePng(this.readVisual(blob)))); } catch { decoded.set(blob, null); }
+      }
+      return decoded.get(blob)!;
+    };
+    let filled = 0;
+    const frameUpdate = db.prepare(`UPDATE screen_frames SET pixel_digest = ? WHERE checkpoint_id = ? AND state_id = ? AND profile_id = ? AND pixel_digest IS NULL`);
+    for (const row of frames) {
+      const digest = digestOf(row.image_digest);
+      if (digest) filled += Number(frameUpdate.run(digest, row.checkpoint_id, stateId, profileId).changes);
+    }
+    const cropUpdate = db.prepare(`UPDATE component_versions SET pixel_digest = ? WHERE checkpoint_id = ? AND state_id = ? AND profile_id = ?
+      AND component_key = ? AND occurrence = ? AND pixel_digest IS NULL`);
+    for (const row of crops) {
+      const digest = digestOf(row.crop_digest);
+      if (digest) filled += Number(cropUpdate.run(digest, row.checkpoint_id, stateId, profileId, row.component_key, row.occurrence).changes);
+    }
+    return filled;
   }
 
   // Aggregates for the history browser: what has history, and how many real (changed) versions.
@@ -682,7 +733,7 @@ export class WorkspaceStore {
     if (lstatSync(directory).isSymbolicLink()) throw new Error("Visual directory is a symlink");
     let bytes = 0;
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (entry.isFile() && /^[a-f0-9]{64}\.png$/.test(entry.name)) bytes += lstatSync(join(directory, entry.name)).size;
+      if (entry.isFile() && /^[a-f0-9]{64}\.(?:png|webp)$/.test(entry.name)) bytes += lstatSync(join(directory, entry.name)).size;
     }
     return bytes;
   }
@@ -907,28 +958,39 @@ export class WorkspaceStore {
     return json;
   }
 
-  writeVisual(bytes: Buffer): string {
+  // Files are content-addressed by their bytes and named for their format: `<sha256>.png` or `<sha256>.webp`.
+  writeVisual(bytes: Buffer, format: ImageFormat = "png"): string {
+    if (!IMAGE_FORMATS.includes(format)) throw new Error("Invalid visual format");
     const digest = sha256(bytes);
-    const path = this.visualPath(digest);
+    const path = this.visualPath(digest, format);
     if (!existsSync(path)) atomicWrite(path, bytes);
     this.readVisual(digest);
     return digest;
   }
 
   readVisual(digest: string): Buffer {
-    const path = this.visualPath(digest);
-    if (!existsSync(path) || !lstatSync(path).isFile()) throw new Error("Visual unavailable");
-    const bytes = readFileSync(path);
+    const format = this.visualFormat(digest);
+    if (!format) throw new Error("Visual unavailable");
+    const bytes = readFileSync(this.visualPath(digest, format));
     if (sha256(bytes) !== digest) throw new Error("Visual corrupt");
     return bytes;
   }
 
-  private visualPath(digest: string): string {
+  // Which file holds this digest. WebP is checked first; images written before WebP support are PNG.
+  visualFormat(digest: string): ImageFormat | undefined {
+    for (const format of ["webp", "png"] as const) {
+      const path = this.visualPath(digest, format);
+      if (existsSync(path) && lstatSync(path).isFile()) return format;
+    }
+    return undefined;
+  }
+
+  private visualPath(digest: string, format: ImageFormat): string {
     this.database();
     if (!HEX_SHA256.test(digest)) throw new Error("Invalid visual digest");
     const directory = join(this.storage, "visuals");
     if (existsSync(directory) && lstatSync(directory).isSymbolicLink()) throw new Error("Visual directory is a symlink");
-    return join(directory, `${digest}.png`);
+    return join(directory, `${digest}.${format}`);
   }
 
   private database(): DatabaseSync {

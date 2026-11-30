@@ -153,7 +153,7 @@ export class ViewerServer {
           captureMode: frame.captureMode,
           ...(frame.reason ? { reason: frame.reason } : {}),
           ...(frame.unchangedFrom ? { unchangedFrom: frame.unchangedFrom, unchangedFromIteration: iterations.get(frame.unchangedFrom)?.iteration } : {}),
-          ...(frame.imageDigest ? { imageUrl: `/api/visuals/${frame.imageDigest}.png` } : {}),
+          ...(frame.imageDigest ? { imageUrl: `/api/visuals/${frame.imageDigest}.${frame.imageFormat ?? 'png'}` } : {}),
         })) });
       }
       if (url.pathname === '/api/history/components') {
@@ -169,14 +169,19 @@ export class ViewerServer {
           checkpointId: version.checkpointId, ...iterations.get(version.checkpointId), stateId: version.stateId,
           profileId: version.profileId, occurrence: version.occurrence, box: version.box, captureMode: version.captureMode,
           ...(version.unchangedFrom ? { unchangedFrom: version.unchangedFrom, unchangedFromIteration: iterations.get(version.unchangedFrom)?.iteration } : {}),
-          imageUrl: `/api/visuals/${version.cropDigest}.png`,
+          imageUrl: `/api/visuals/${version.cropDigest}.${version.imageFormat ?? 'png'}`,
         })) });
       }
-      const visualMatch = /^\/api\/visuals\/([a-f0-9]{64})\.png$/.exec(url.pathname);
+      const visualMatch = /^\/api\/visuals\/([a-f0-9]{64})\.(png|webp)$/.exec(url.pathname);
       if (visualMatch) {
-        const digest = visualMatch[1]!;
-        if (!HEX_DIGEST.test(digest) || !this.store.visualReferenced(digest)) return this.respond(response, 404, 'Visual unavailable');
-        return this.respond(response, 200, this.store.readVisual(digest), 'image/png');
+        const [, digest, format] = visualMatch as unknown as [string, string, 'png' | 'webp'];
+        // Only referenced digests, and only under the extension the file was stored with.
+        if (!HEX_DIGEST.test(digest) || !this.store.visualReferenced(digest) || this.store.visualFormat(digest) !== format) {
+          return this.respond(response, 404, 'Visual unavailable');
+        }
+        // Content-addressed: the bytes behind a URL never change.
+        response.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+        return this.respond(response, 200, this.store.readVisual(digest), format === 'webp' ? 'image/webp' : 'image/png');
       }
       if (url.pathname === '/api/git') return this.json(response, readGitHistory(this.root));
       const filesMatch = /^\/api\/checkpoints\/([^/]+)\/files$/.exec(url.pathname);

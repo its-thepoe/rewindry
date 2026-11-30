@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { ViewerServer } from '../../src/api.ts';
-import { decodePng } from '../../src/png.ts';
+import { assertColor, decodeVisual, pixel } from './images.ts';
 import { WorkspaceStore } from '../../src/store.ts';
 
 const DIALOG = 'src/attribution/ItemDialog.tsx#ItemDialog';
@@ -68,13 +68,12 @@ test('backfill replays a learned dialog onto older checkpoints as labelled per-c
     }
     // Each replay rendered that checkpoint's own saved colour.
     const desktop = store.listComponentVersions(DIALOG, 'desktop').filter((version) => version.stateId === dialogState.id);
-    const colour = (digest: string) => {
-      const image = decodePng(store.readVisual(digest));
-      const offset = ((image.height - 4) * image.width + 8) * 4;
-      return [...image.data.subarray(offset, offset + 3)];
+    const colour = async (digest: string) => {
+      const image = await decodeVisual(store.readVisual(digest));
+      return pixel(image, 8, image.height - 4);
     };
-    assert.deepEqual(colour(desktop[0]!.cropDigest), [0xff, 0xff, 0xff]);
-    assert.deepEqual(colour(desktop[1]!.cropDigest), [0xfd, 0xe6, 0x8a]);
+    assertColor(await colour(desktop[0]!.cropDigest), [0xff, 0xff, 0xff], 'white iteration');
+    assertColor(await colour(desktop[1]!.cropDigest), [0xfd, 0xe6, 0x8a], 'yellow iteration');
     // Replays of old code never rewrite what the state means today.
     assert.deepEqual(store.listUiStates().find((state) => state.id === dialogState.id)?.components, [DIALOG]);
 
@@ -169,20 +168,20 @@ test('backfill serves old source with a Vite config named in preview.viteConfig,
 
     const versions = store.listComponentVersions(DIALOG, 'desktop').filter((version) => version.stateId === dialogState.id);
     assert.deepEqual(versions.map((version) => version.checkpointId), [white.id, yellow.id]);
-    const colour = (digest: string) => {
-      const image = decodePng(store.readVisual(digest));
-      const offset = ((image.height - 4) * image.width + 8) * 4;
-      return [...image.data.subarray(offset, offset + 3)];
+    const colour = async (digest: string) => {
+      const image = await decodeVisual(store.readVisual(digest));
+      return pixel(image, 8, image.height - 4);
     };
-    assert.deepEqual(versions.map((version) => colour(version.cropDigest)), [[0xff, 0xff, 0xff], [0xfd, 0xe6, 0x8a]]);
+    assertColor(await colour(versions[0]!.cropDigest), [0xff, 0xff, 0xff], 'white iteration');
+    assertColor(await colour(versions[1]!.cropDigest), [0xfd, 0xe6, 0x8a], 'yellow iteration');
     // Both iterations were served through the named config: its page colour is in every replayed frame.
     const frames = store.listScreenFrames(dialogState.id, 'desktop').filter((frame) => frame.imageDigest);
     assert.equal(frames.length, 2);
     // At mobile the bottom bar is followed too: Rewindry's widget did not mount over it.
     assert.deepEqual(store.listScreenFrames(dialogState.id, 'mobile').map((frame) => frame.status), ['captured', 'captured']);
     for (const frame of frames) {
-      const image = decodePng(store.readVisual(frame.imageDigest!));
-      assert.deepEqual([...image.data.subarray(((2 * image.width) + 2) * 4, ((2 * image.width) + 2) * 4 + 3)], [0x0b, 0x6d, 0x65], frame.checkpointId);
+      const image = await decodeVisual(store.readVisual(frame.imageDigest!));
+      assertColor(pixel(image, 2, 2), [0x0b, 0x6d, 0x65], frame.checkpointId);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
