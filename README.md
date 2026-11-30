@@ -52,36 +52,93 @@ Rewindry can keep a separate history for every screen and React component you wo
 **What it never records.** Typed text, input values, clipboard, cookies and browser storage. The dev server rejects any report that carries them.
 
 **How it captures, with no browser open.** After each update (an agent turn or a group of edits), Rewindry renders screens in a background browser:
-- It renders your landing page, plus every learned screen that uses a file you changed.
-- It replays the saved clicks and screenshots each screen at every breakpoint.
-- It cuts out every React component it can attribute to a source file. A sheet or dialog is cut to its own panel: an empty full-screen backdrop, or a transparent full-screen layer that only positions the panel, is left out, so changes to the page behind it don't count as new versions.
-- Identical screenshots and crops are stored once and recorded as unchanged. A history therefore shows only real visual changes, even when older iterations are backfilled after newer ones were captured.
+- It renders your landing page, every screen declared in `rewindry.capture.json` (see below), and every learned screen that uses a file you changed. Screen capture runs even when the timeline thumbnail fails.
+- It replays the saved clicks and screenshots each screen at every breakpoint. Each frame is one viewport (for example 390×844 on mobile). A declared screen can ask for the full page.
+- Before each screenshot it waits for network idle, web fonts, your readiness marker if you set one, and the page to stop changing.
+- It cuts out every React component it can attribute to a source file. Components below the fold are still cropped whole: the page is scrolled a viewport at a time for crops only. A sheet or dialog is cut to its own panel: an empty full-screen backdrop, or a transparent full-screen layer that only positions the panel, is left out, so changes to the page behind it don't count as new versions.
+- Screenshots that show the same pixels as the previous version are stored once and recorded as unchanged, whatever format either was saved in. A history therefore shows only real visual changes, even when older iterations are backfilled after newer ones were captured.
+- Changed images are stored as WebP, which is about 2.4 times smaller than PNG on a typical dashboard frame. PNG is kept when it is smaller or when WebP encoding is unavailable.
 - At most 36 screenshots are taken per update. Screens over that limit are recorded as skipped.
-- If a saved click no longer matches anything, that screen is marked unreachable for the update and keeps its earlier images. The next time you open it in a browser, the path is relearned. A screen that could not be reached in three updates in a row is retired: it is no longer replayed, and keeps its history, until you open it in a browser again.
+- **Every update leaves a record**, even when nothing could be captured. The record says why: dev server not running, code changed during capture, or an error. `rewindry status` sums the last 7 days, and `rewindry doctor` warns when the last 3 captures did not complete.
+- If a saved click no longer matches anything, that screen is marked unreachable for the update and keeps its earlier images, which are never reused as the new version. The next time you open it in a browser, the path is relearned. A screen that could not be reached in three updates in a row is retired: it is no longer replayed, and keeps its history, until you open it in a browser again. Retired screens are counted in the viewer and in `status`.
+
+**Capture settings and lanes.** A frame's capture settings (size, sharpness, touch, browser identity, viewport or full page) define its *lane*. Versions are compared only within one lane. When you change a setting, history continues in a new lane and the viewer marks where. Frames captured before this release form their own lane. A Chromium upgrade is noted on the frame but does not start a new lane.
+
+**Not applicable versus broken.** A screen that is meant to be missing at a breakpoint (declared in `rewindry.capture.json`) is recorded as *not applicable* and is not rendered. A screen that should be there but could not be captured is recorded as broken, with the reason: click path failed, selector missing, page did not load, timed out, page error or compiler error.
 
 **Looking back.** Run `rewindry viewer` and choose **Screens**:
 - The menus show how many iterations each component and screen changed in.
 - *Component* shows one component's real versions. It opens on the screen where one copy of the component changed in the most iterations at one breakpoint. A component drawn several times on a screen, such as list items or board cells, is followed one *Instance* at a time, in page order.
-- *Screen* shows a whole screen's versions.
+- *Screen* shows a whole screen's versions. *Show gaps* adds a tile for each update without an image: hatched and neutral when not applicable, with a red edge and the reason when broken.
 - *Breakpoint* narrows either view to one size.
-- Compare puts two versions side by side.
+- Versions are grouped by day. *Jump to date* appears when history spans more than three days.
+- Select two versions to compare them side by side. Two versions in the same lane can also be compared by **Swipe**, **Onion skin** or **Difference**, which highlights changed pixels and says what share changed.
+- A strip of 14 day cells appears when a recent update was not captured.
 - *Code at this iteration* opens that iteration's files and diff.
 
-Options in the `preview` object of `.rewindry/config.json`:
+**Milestones.** Pin an iteration you want to keep as evidence:
+
+```sh
+node dist/cli.js milestone add latest --name "Checkout v2" --verdict approved --note "Reviewed with design"
+node dist/cli.js milestone list
+```
+
+- A verdict is `explored`, `rejected`, `approved` or `shipped`.
+- A milestone captures every declared screen, the landing page, and the learned screens captured at that iteration. Each breakpoint is captured at 2× sharpness, plus a width sweep from 320 to 1920 px in 100 px steps, all as lossless PNG. A sweep catches layouts that break between your breakpoints.
+- `latest` (or any iteration that matches your working copy) is captured from your running dev server. An older iteration runs its saved code in a temporary copy, the same way backfill does, and needs `--run-historical-source`.
+- At most 400 frames per milestone. Nothing is saved if the code or the dev server changes during capture.
+- In the viewer, pinned versions carry a star and their verdict. *Milestones only* filters to them, and a pinned version offers *Sharp (2×)* and *Width sweep* views.
+
+**`rewindry.capture.json`.** Check this file into your project to share capture settings with every machine and teammate. Every key is optional except `schemaVersion`, and unknown keys are refused so typos are caught:
+
+```json
+{
+  "schemaVersion": 1,
+  "profiles": [
+    { "id": "mobile", "label": "Mobile", "width": 390, "height": 844, "deviceScaleFactor": 1, "isMobile": true, "hasTouch": true, "userAgent": "device:iPhone 13" },
+    { "id": "tablet", "label": "Tablet", "width": 768, "height": 1024, "deviceScaleFactor": 1 },
+    { "id": "desktop", "label": "Desktop", "width": 1440, "height": 900, "deviceScaleFactor": 1 }
+  ],
+  "readiness": { "selector": "[data-app-ready]", "timeoutMs": 5000 },
+  "noise": { "freezeTime": "2026-01-01T09:00:00Z", "mask": ["[data-live-clock]"] },
+  "screens": [
+    { "id": "checkout", "route": "/checkout" },
+    { "id": "filters-sidebar", "route": "/search", "selector": "[data-archive='filters']", "notApplicable": ["mobile"] },
+    { "id": "billing", "route": "/settings/billing", "fullPage": true, "mask": [".card-number"] }
+  ],
+  "notApplicable": [{ "route": "/admin", "profiles": ["mobile"] }],
+  "milestone": { "deviceScaleFactor": 2, "sweep": { "from": 320, "to": 1920, "step": 100, "height": 900 } }
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `profiles` | Up to 6 breakpoints. Without this key: the ones above, all at DPR 1. A `userAgent` of `device:<name>` takes Playwright's user agent for that device. |
+| `readiness` | A selector that must exist before a screenshot. If it never appears, the frame fails with a timeout instead of capturing a half-loaded page. |
+| `noise.freezeTime` | Fixes the page clock, so relative times stay the same. Off by default, because it can break apps that poll. |
+| `noise.mask`, `screens[].mask` | Selectors painted magenta in every frame and crop. Changes inside a masked area never count as changes. |
+| `screens` | Screens always captured, in every update. `selector` must be visible and is also cropped as its own component, even without React. A selector that is missing or hidden is reported as broken, unless that breakpoint is in `notApplicable`. |
+| `notApplicable` | A route rule: `/admin` covers `/admin` and everything under it. |
+| `milestone` | The sharpness and width sweep used by `rewindry milestone add`. |
+
+The file is saved with each checkpoint. Backfill uses today's copy, so older iterations replay at today's breakpoints, and backfill says so. `rewindry doctor` warns when the file is invalid, or when it and `.rewindry/config.json` both define profiles (the shared file wins).
+
+Per-machine options stay in the `preview` object of `.rewindry/config.json`:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `widget` | `true` | `false` hides the development timeline widget. Capture and learning keep running. You can also pass `rewindryPreviewPlugin(appId, { widget: false })`. Don't remove the plugin to hide the widget, because removing it stops capture. |
 | `route` | `/` | The landing page that always gets history, for example `/?welcome=1`. |
-| `profiles` | mobile 390×844 @2x, tablet 768×1024 @2x, desktop 1280×800 | Up to 6 breakpoints, each `{ "id", "label", "width", "height", "isMobile", "hasTouch", "deviceScaleFactor" }`. |
+| `profiles` | as above | Used only when `rewindry.capture.json` defines none. Same shape as above. |
 | `viteConfig` | `vite.config.*` | Your Vite config when it has another name, such as `vite.demo-site.config.ts`. It is saved with each checkpoint, and backfill serves old iterations with it. Iterations saved before you set it use today's copy, and backfill says so. |
 | `viteConfigLoader` | Vite's default | `bundle`, `runner` or `native`, passed to Vite when backfill loads the config. `bundle` writes a temporary file under `node_modules/.vite-temp`. |
 
+**Upgrading.** This release moves the local history database to schema version 4. The upgrade runs once, keeps every existing checkpoint and image, and can't be reversed by an older Rewindry: version 0.1.6 and earlier refuse a version 4 store. Back up `.rewindry/index.sqlite` before trying a source build on a project that an older Rewindry daemon also records. See [failure recovery](DOCS/failure-recovery.md).
+
 **Limits:**
-- Component zoom needs a React development build: React 19, or React 18 with the usual JSX dev transform (as `@vitejs/plugin-react` adds). Other apps get screen-level history only.
-- Apps that fix the page height and scroll an inner panel get one viewport-sized screenshot per screen. Rewindry scrolls that panel to crop components further down.
-- Screens that only appear on hover, or after typing, are not learned.
-- Replays use your local dev server and data, so live backend data, sign-in state, time and randomness can make pixels differ from what you saw.
+- Component zoom needs a React development build: React 19, or React 18 with the usual JSX dev transform (as `@vitejs/plugin-react` adds). Other apps get screen-level history, plus a component lane for each declared `selector`.
+- Screens that only appear on hover, or after typing, are not learned. Declare them if a route alone reaches them.
+- Replays use your local dev server and data, so live backend data, sign-in state, time and randomness can make pixels differ from what you saw. `noise` settings reduce this.
 - Only Chromium rendering has been tested.
 
 ## Named visual captures
@@ -142,8 +199,10 @@ Run these from the project root:
 | --- | --- |
 | `npx rewindry@latest setup --dry-run` | Preview setup changes without writing files. |
 | `npx rewindry@latest setup` | Install or refresh Rewindry for this project. Safe to rerun. |
-| `npx rewindry@latest status` | Check source capture, workspace registration, and preview configuration. |
+| `npx rewindry@latest status` | Check source capture, workspace registration, and preview configuration. A source build adds a screen-history line for the last 7 days. |
 | `npx rewindry@latest doctor` | Show status plus service and capture diagnostics. |
+| `node dist/cli.js milestone add <latest|checkpoint> --name … --verdict …` | Pin an iteration with sharp frames and a width sweep (source build only). |
+| `node dist/cli.js milestone list` | List milestones (source build only). |
 | `npx rewindry@latest viewer` | Open saved history in the standalone local viewer. |
 | `npx rewindry@latest setup --rebind-moved` | Explicitly register a project after moving its directory. |
 | `npx rewindry@latest uninstall` | Remove this project's Rewindry integrations and service registration; keep its history. |

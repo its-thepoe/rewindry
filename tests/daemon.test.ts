@@ -160,6 +160,9 @@ test('status and doctor show truthful capabilities; dry-run setup writes nothing
     assert.equal(plan.framework, 'vite');
     assert.equal(plan.packageManager, 'npm');
     assert.equal(plan.changesApplied, false);
+    assert.match(plan.captureSettings, /^Optional: commit rewindry.capture.json at the project root/);
+    writeFileSync(join(root, 'rewindry.capture.json'), '{"schemaVersion":1}');
+    assert.equal(setupPlan(root, dataDir).captureSettings, 'Using rewindry.capture.json for screen capture settings');
     assert.equal(await runCli(['setup', '--dry-run', '--root', root, '--data-dir', dataDir], io), 0);
     assert.equal(existsSync(dataDir), false);
     assert.equal(existsSync(join(root, '.rewindry')), false);

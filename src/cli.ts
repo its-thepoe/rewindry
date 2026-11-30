@@ -15,6 +15,7 @@ import { installViteIntegration, uninstallViteIntegration } from './vite-install
 import { runBackfill } from './backfill.ts';
 import { screenHistoryLines } from './coverage.ts';
 import { runMilestone } from './milestone.ts';
+import { CAPTURE_CONFIG_FILE } from './capture-config.ts';
 
 type CliIo = { out: (line: string) => void; error: (line: string) => void };
 const defaultIo: CliIo = { out: console.log, error: console.error };
@@ -28,6 +29,7 @@ export type SetupPlan = {
   serviceRegistration: string;
   hookConfiguration: string;
   detectedAgents: { provider: string; version: string; status: 'supported' | 'not_verified' }[];
+  captureSettings: string;
   candidateHookFiles: string[];
   permissions: string[];
   changesApplied: false;
@@ -133,6 +135,10 @@ export function setupPlan(root: string, dataDir = userDataDir(), withHooks = fal
       ? `Automatic hooks for verified providers: ${hookProviders.join(', ')}`
       : detectedAgents.length ? 'Detected agent(s), but none have a verified hook edition' : 'No supported agent CLI detected',
     detectedAgents,
+    // Setup never writes this file; it only says whether the project shares capture settings.
+    captureSettings: existsSync(join(canonicalRoot, CAPTURE_CONFIG_FILE))
+      ? `Using ${CAPTURE_CONFIG_FILE} for screen capture settings`
+      : `Optional: commit ${CAPTURE_CONFIG_FILE} at the project root to share screen capture settings (see README)`,
     candidateHookFiles: [
       ...(hookProviders.includes('codex-cli') ? [join(canonicalRoot, '.codex', 'hooks.json')] : []),
       ...(hookProviders.includes('cursor') || withHooks ? [join(canonicalRoot, '.cursor', 'hooks.json')] : []),
