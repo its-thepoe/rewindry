@@ -386,7 +386,7 @@ project/
 
 System/user application data outside the repository may contain a versioned agent executable, registered absolute repo paths, locks and small operational logs. It must not hold project snapshots or screenshot history.
 
-Default `.gitignore` excludes `.rewindry/` history while allowing opt-in sharing of configuration. Cloning a Git repo **does not copy ignored local history**. Copying the folder including `.rewindry/` or exporting history is a later portability path. Show disk-use stats and configurable retention. Do not delete persisted source objects needed by existing checkpoints.
+Default `.gitignore` excludes `.rewindry/` history while allowing opt-in sharing of configuration. Cloning a Git repo **does not copy ignored local history**. Copying the folder including `.rewindry/` is one portability path. **Amendment (plan 004 phase 9, approved by the user 1 Dec 2026):** `rewindry export` writes a plain-file archive of the visual history (content-addressed images, per-checkpoint JSON manifests, milestones and an offline viewer) to a local folder the user chooses; Rewindry itself never uploads. The user copies that folder to storage they own with their own tool. The export holds images and metadata only, never source file contents or saved sign-in state. Show disk-use stats and configurable retention. Do not delete persisted source objects needed by existing checkpoints.
 
 If a repo moves, re-register it rather than assuming the old absolute location is still live. Uninstall removes integration/registration but keeps snapshots unless the user explicitly requests deletion. Production builds must never bundle the viewer or history store.
 
@@ -503,7 +503,7 @@ These are milestones in one **read-only visual-history MVP**, not separate user-
 ## 23. Explicitly postponed features
 
 - Restore/apply old code, undo, fork a checkpoint, Git checkout, live execution of historical application states.
-- Exporting video/GIF, hosted sharing, cloud synchronisation and team accounts.
+- Exporting video/GIF, hosted sharing, cloud synchronisation and team accounts. (A local plain-file archive export with no upload is in scope since plan 004 phase 9; see §16. Rewindry still never uploads, syncs or hosts history.)
 - Importing proprietary agent-private snapshot databases, prompts or uncommitted histories from before installation.
 - Automatic historical screenshot reconstruction and execution of older dependencies.
 - Cloud-agent instrumentation, unsupported/unwatched worktrees, fully general multi-framework capture.

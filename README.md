@@ -89,6 +89,21 @@ node dist/cli.js milestone list
 - At most 400 frames per milestone. Nothing is saved if the code or the dev server changes during capture.
 - In the viewer, pinned versions carry a star and their verdict. *Milestones only* filters to them, and a pinned version offers *Sharp (2×)* and *Width sweep* views.
 
+**Keeping a copy off your machine.** `.rewindry/` lives only on this machine. To keep the screen history somewhere safer, export it to a folder and copy that folder to storage you own:
+
+```sh
+node dist/cli.js export --out ~/rewindry-archives/my-app
+rclone copy --immutable ~/rewindry-archives/my-app r2:my-bucket/my-app
+node dist/cli.js export --verify ~/rewindry-archives/my-app
+```
+
+- The folder holds every screenshot and crop once, named by its SHA-256 hash, plus one JSON file per update, your milestones, and a viewer (`viewer/index.html`) that opens offline with no server.
+- Images and metadata only. The export lists which files each update changed, never their contents.
+- Re-running only adds what is new, so the same copy command can run after every export. `--since 2026-11-01` exports only newer updates.
+- `--verify` checks every image against its hash, on the folder alone. Run it on a fresh download of your bucket to prove the copy is restorable.
+- **Rewindry never uploads anything.** You run the copy, with your own tool and credentials. Keep the bucket private: screenshots can show personal data.
+- The folder can't be inside your project's source tree (it would end up in your checkpoints); anywhere else, or under `.rewindry/`, is fine.
+
 **`rewindry.capture.json`.** Check this file into your project to share capture settings with every machine and teammate. Every key is optional except `schemaVersion`, and unknown keys are refused so typos are caught:
 
 ```json
@@ -203,6 +218,8 @@ Run these from the project root:
 | `npx rewindry@latest doctor` | Show status plus service and capture diagnostics. |
 | `node dist/cli.js milestone add <latest|checkpoint> --name … --verdict …` | Pin an iteration with sharp frames and a width sweep (source build only). |
 | `node dist/cli.js milestone list` | List milestones (source build only). |
+| `node dist/cli.js export --out <dir> [--since <date>]` | Write a self-checking archive of the screen history for you to copy off the machine (source build only). |
+| `node dist/cli.js export --verify <dir>` | Check every image in an archive against its hash. |
 | `npx rewindry@latest viewer` | Open saved history in the standalone local viewer. |
 | `npx rewindry@latest setup --rebind-moved` | Explicitly register a project after moving its directory. |
 | `npx rewindry@latest uninstall` | Remove this project's Rewindry integrations and service registration; keep its history. |

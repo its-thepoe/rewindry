@@ -827,10 +827,20 @@ export class WorkspaceStore {
   }
 
   listScreenFrames(stateId: string, profileId?: string): ScreenFrame[] {
+    return this.screenFrames(stateId, profileId ?? null);
+  }
+
+  // Every frame of every screen, in checkpoint order (for the archive export).
+  listAllScreenFrames(): ScreenFrame[] {
+    return this.screenFrames(null, null);
+  }
+
+  private screenFrames(stateId: string | null, profileId: string | null): ScreenFrame[] {
     const rows = this.database().prepare(`
       SELECT screen_frames.* FROM screen_frames JOIN checkpoints ON checkpoints.id = screen_frames.checkpoint_id
-      WHERE state_id = ? AND (? IS NULL OR profile_id = ?) ORDER BY checkpoints.created_at, checkpoints.rowid, profile_id
-    `).all(stateId, profileId ?? null, profileId ?? null) as Record<string, string | null>[];
+      WHERE (? IS NULL OR state_id = ?) AND (? IS NULL OR profile_id = ?)
+      ORDER BY checkpoints.created_at, checkpoints.rowid, state_id, profile_id
+    `).all(stateId, stateId, profileId, profileId) as Record<string, string | null>[];
     return rows.map((row) => ({
       checkpointId: row.checkpoint_id!, stateId: row.state_id!, profileId: row.profile_id!, status: row.status as FrameStatus,
       captureMode: row.capture_mode as ScreenFrame["captureMode"], capturedAt: row.captured_at!,
@@ -844,13 +854,22 @@ export class WorkspaceStore {
   }
 
   listComponentVersions(componentKey: string, profileId?: string): ComponentVersion[] {
+    return this.componentVersions(componentKey, profileId ?? null);
+  }
+
+  // Every component crop, in checkpoint order (for the archive export).
+  listAllComponentVersions(): ComponentVersion[] {
+    return this.componentVersions(null, null);
+  }
+
+  private componentVersions(componentKey: string | null, profileId: string | null): ComponentVersion[] {
     const rows = this.database().prepare(`
       SELECT component_versions.*, screen_frames.capture_mode, screen_frames.profile_fingerprint, screen_frames.render_json FROM component_versions
       JOIN checkpoints ON checkpoints.id = component_versions.checkpoint_id
       JOIN screen_frames USING (checkpoint_id, state_id, profile_id)
-      WHERE component_key = ? AND (? IS NULL OR component_versions.profile_id = ?)
-      ORDER BY checkpoints.created_at, checkpoints.rowid, component_versions.state_id, component_versions.profile_id, occurrence
-    `).all(componentKey, profileId ?? null, profileId ?? null) as Record<string, string | number | null>[];
+      WHERE (? IS NULL OR component_key = ?) AND (? IS NULL OR component_versions.profile_id = ?)
+      ORDER BY checkpoints.created_at, checkpoints.rowid, component_versions.state_id, component_versions.profile_id, component_key, occurrence
+    `).all(componentKey, componentKey, profileId, profileId) as Record<string, string | number | null>[];
     return rows.map((row) => ({
       checkpointId: row.checkpoint_id as string, stateId: row.state_id as string, profileId: row.profile_id as string,
       componentKey: row.component_key as string, occurrence: row.occurrence as number, cropDigest: row.crop_digest as string,

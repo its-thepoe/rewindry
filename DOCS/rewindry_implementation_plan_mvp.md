@@ -179,6 +179,7 @@ If G2 fails, **do not build the visual timeline yet**.
 | M6-07 | Run full platform/agent/version compatibility suite, failure injection and README validation | All | Capability claims grounded by passing tests; known gaps documented |
 | M6-08 | Prepare MIT/Apache licence choice, contribution guide, SECURITY policy, release notes and source package audit | M6-07 | Public release has reproducible install/build, clear licence and no secrets |
 | M6-09 | Run original PRD 25 acceptance criteria and map each to test case/evidence | All | All mandatory criteria pass on declared targets, or release is blocked |
+| M6-15 | Portable archive export (plan 004 phase 9, PRD §16 amendment approved 1 Dec 2026): `rewindry export --out`, `--verify`, offline viewer | M5-17 | Images and metadata only; create-only blobs; never inside the source tree; no upload; verify passes from the archive alone and names missing or corrupt images |
 
 **Exit gate G6 / MVP release:** a new developer reproduces the end-to-end journey with only the setup command and normal dev command. The UI is read-only, code history intact, active app unchanged, and compatibility status honest.
 

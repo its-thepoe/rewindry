@@ -164,6 +164,16 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
     if (command === 'hook') return await runHook(rest, io);
     const root = option(rest, '--root', process.cwd());
     const dataDir = option(rest, '--data-dir', userDataDir());
+    if (command === 'export') {
+      const { WorkspaceStore } = await import('./store.ts');
+      const { runExport } = await import('./export.ts');
+      const own = rest.filter((value, index) => !['--root', '--data-dir'].includes(value) && !['--root', '--data-dir'].includes(rest[index - 1] ?? ''));
+      // --verify reads only the archive; it needs no project store.
+      if (own.includes('--verify')) return await runExport(root, own, io);
+      const store = new WorkspaceStore(root);
+      store.initialize();
+      return await runExport(root, own, io, store);
+    }
     if (command === 'milestone') {
       const { WorkspaceStore } = await import('./store.ts');
       const { runMilestone } = await import('./milestone.ts');
@@ -337,7 +347,7 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
       }
       return 0;
     }
-    io.error('Usage: rewindry <setup|serve|viewer|backfill|milestone|status|doctor|uninstall> [--dry-run] [--hooks] [--rebind-moved] [--run-historical-source] [--last N] [--root PATH] [--data-dir PATH]');
+    io.error('Usage: rewindry <setup|serve|viewer|backfill|milestone|export|status|doctor|uninstall> [--dry-run] [--hooks] [--rebind-moved] [--run-historical-source] [--last N] [--root PATH] [--data-dir PATH]');
     return 2;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

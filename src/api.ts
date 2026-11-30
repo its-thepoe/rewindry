@@ -19,7 +19,7 @@ const MAX_COMPONENT_KEY = 512;
 type StepSummary = { action?: unknown; key?: unknown; target?: { by?: unknown; name?: unknown; value?: unknown }[] };
 
 // A readable name for a learned state: its URL, plus what the last step clicked when it took clicks to reach.
-function stateLabel(route: string, path: unknown[]): string {
+export function stateLabel(route: string, path: unknown[]): string {
   const last = path.at(-1) as StepSummary | undefined;
   if (!last) return route;
   if (last.action === 'key') return `${route} · after ${String(last.key)}`;

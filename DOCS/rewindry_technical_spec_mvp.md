@@ -12,6 +12,7 @@
 - Proposed internal names, schema, durations and paths below are design decisions for implementation, **not assertions about a shipped product or guaranteed third-party capabilities**.
 - **Invariant:** one *completed, changed, recognised agent user turn* produces at most one visible checkpoint; no intermediate writes produce visible dots. Non-agent edits group after inactivity. Source-only checkpoints are valid.
 - **MVP is read-only:** do not implement restore, apply patch, revert, checkout, fork, historical execution, code-to-workspace copy, video export, accounts or cloud sync.
+- **Amendment (plan 004 phase 9, approved 1 Dec 2026):** `rewindry export` writes a plain-file archive (images, manifests, milestones, offline viewer) to a local folder; Rewindry itself never uploads. Copying that folder anywhere is the user's own action.
 
 ## 1. Supported baseline and deliberate limitations
 
