@@ -1,6 +1,6 @@
 # Rewindry project status
 
-Updated: 12 November 2026
+Updated: 30 November 2026
 
 Legend: 🟢 done · 🟡 in progress · 🔴 blocked · ⚪ not started. A milestone is green only when its exit gate has evidence.
 
@@ -77,6 +77,7 @@ Customer setup target: one Rewindry setup command discovers supported installed 
 | M3-05 | 🟢 | Capability registry verifies Codex CLI 0.144.4, Cursor IDE 3.24.9 and Claude Code 2.1.296; version-selection tests pass. |
 | M3-06 | 🟢 | Linked Git worktrees retain separate source history and app provenance; one daemon routes events and reports status independently for multiple roots |
 | M3-07 | 🟡 | JSON merge/uninstall preserves existing handlers in fixture tests; real user configs not exercised |
+| M3-08 | 🟢 | Hook startup cost (Plan 004 target under 200 ms). `rewindry hook` now loads only `src/hook.ts`, `src/adapters.ts` and `src/daemon-client.ts`; `src/cli.ts` imports install, store, api, vite-install, backfill and the daemon lazily inside the commands that use them. Installed hook configs still call `dist/cli.js hook …`, so existing configs need no change. `tests/hook-entry.test.ts` fails if the hook or CLI entry statically imports playwright, ui-capture, api, runtime, store, daemon, install, vite-install, backfill, hooks or any npm package. Measured 30 Nov 2026 (macOS arm64, Node 26.0.0, throwaway `serve` daemon in a temp data dir, Claude Code payloads, 10 runs per hook interleaved with the `acf1882` build, 3 rounds, machine load average 12–19 on 8 cores): `UserPromptSubmit` median 97–134 ms (was 322–410 ms), `Stop` 102–129 ms (was 335–452 ms); bare `node -e 0` 68–78 ms; daemon status round trip 1–2 ms. Importing `dist/cli.js` fell from about 300 ms to about 80 ms. Typecheck, `npm test` (132 pass) and `npm run test:e2e` (9 pass, 1 skipped) pass; `setup --dry-run` works. This is synthetic hook timing, not a real agent-host measurement. |
 
 ## M4 — Installation and persistent operation
 

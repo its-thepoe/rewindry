@@ -5,14 +5,12 @@ import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LocalDaemon, daemonSocketPath, previewConfigured, queryDaemon, sendHookEvent, userDataDir } from './daemon.ts';
-import { installWorkspace, registeredWorkspace, registeredWorkspaces, uninstallWorkspace } from './install.ts';
-import { normalizeHook, PROVIDER_CAPABILITIES, type Provider } from './adapters.ts';
-import { WorkspaceStore } from './store.ts';
-import { ViewerServer } from './api.ts';
-import { installHookConfigs, uninstallHookConfigs } from './hooks.ts';
-import { installViteIntegration, uninstallViteIntegration } from './vite-install.ts';
-import { runBackfill } from './backfill.ts';
+// Only light modules load statically. The hook command runs after every agent
+// turn, so heavy modules (install, store, api, vite-install, backfill, daemon)
+// are imported inside the commands that need them.
+import { daemonSocketPath, queryDaemon, userDataDir } from './daemon-client.ts';
+import { PROVIDER_CAPABILITIES } from './adapters.ts';
+import { runHook } from './hook.ts';
 
 type CliIo = { out: (line: string) => void; error: (line: string) => void };
 const defaultIo: CliIo = { out: console.log, error: console.error };
@@ -157,27 +155,7 @@ function option(args: string[], name: string, fallback: string): string {
 export async function runCli(args: string[], io: CliIo = defaultIo): Promise<number> {
   const [command, ...rest] = args;
   try {
-    if (command === 'hook') {
-      try {
-        const root = option(rest, '--root', process.cwd());
-        const dataDir = option(rest, '--data-dir', userDataDir());
-        const provider = rest[0] as Provider;
-        const hookName = rest[1];
-        const explicitJson = rest.find((arg) => arg.startsWith('{'));
-        let raw = explicitJson ?? '';
-        if (!raw) {
-          for await (const chunk of process.stdin) {
-            raw += String(chunk);
-            if (Buffer.byteLength(raw) > 64 * 1024) throw new Error('Hook payload is too large');
-          }
-        }
-        const workspaceId = createHash('sha256').update(realpathSync(root)).digest('hex');
-        const normalized = normalizeHook(provider, hookName ?? '', JSON.parse(raw), workspaceId);
-        if (normalized) await sendHookEvent(daemonSocketPath(dataDir), normalized);
-      } catch { /* Hooks must never interrupt the host agent. */ }
-      if (rest[0] === 'codex-cli' && rest[1] === 'Stop') io.out('{}');
-      return 0;
-    }
+    if (command === 'hook') return await runHook(rest, io);
     const root = option(rest, '--root', process.cwd());
     const dataDir = option(rest, '--data-dir', userDataDir());
     if (command === 'backfill') {
@@ -194,6 +172,7 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
         }
         last = Number(value);
       }
+      const { runBackfill } = await import('./backfill.ts');
       const summary = await runBackfill(root, io, {}, { last });
       return summary.stopped ? 1 : 0;
     }
@@ -207,6 +186,10 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
         io.error('Cursor and Claude Code hooks are not installed: neither edition has passed a real turn-boundary probe. Verified Codex hooks are installed by normal setup.');
         return 1;
       }
+      const { installWorkspace, registeredWorkspace, registeredWorkspaces } = await import('./install.ts');
+      const { installViteIntegration } = await import('./vite-install.ts');
+      const { installHookConfigs } = await import('./hooks.ts');
+      const { previewConfigured } = await import('./daemon.ts');
       const detectedVersions = detectAgentVersions();
       const hookProviders = verifiedHookProviders(detectedVersions);
       const previousRoot = rest.includes('--rebind-moved') ? registeredWorkspace(dataDir) ?? undefined : undefined;
@@ -247,6 +230,9 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
       return 0;
     }
     if (command === 'uninstall') {
+      const { uninstallWorkspace } = await import('./install.ts');
+      const { uninstallViteIntegration } = await import('./vite-install.ts');
+      const { uninstallHookConfigs } = await import('./hooks.ts');
       uninstallViteIntegration(root);
       uninstallHookConfigs(root, dataDir);
       const removed = await uninstallWorkspace(root, { dataDir });
@@ -254,6 +240,8 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
       return 0;
     }
     if (command === 'serve') {
+      const { registeredWorkspaces } = await import('./install.ts');
+      const { LocalDaemon } = await import('./daemon.ts');
       const roots = registeredWorkspaces(dataDir);
       const daemon = new LocalDaemon(root, { dataDir, workspaceRoots: roots.length ? roots : [root] });
       await daemon.start();
@@ -275,6 +263,8 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
       return 0;
     }
     if (command === 'viewer') {
+      const { WorkspaceStore } = await import('./store.ts');
+      const { ViewerServer } = await import('./api.ts');
       const store = new WorkspaceStore(root);
       store.initialize();
       const configPath = join(realpathSync(root), '.rewindry', 'config.json');
@@ -304,6 +294,7 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
       const canonicalRoot = realpathSync(root);
       const workspaceId = createHash('sha256').update(canonicalRoot).digest('hex');
       const response = await queryDaemon(daemonSocketPath(dataDir), { action: 'status', workspaceId }).catch(() => null);
+      const { registeredWorkspaces } = await import('./install.ts');
       if (!response?.ok || !response.status) {
         const registered = registeredWorkspaces(dataDir);
         io.error(registered.some((registeredRoot) => !existsSync(registeredRoot))
