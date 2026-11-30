@@ -4,20 +4,10 @@ import { writeFileSync } from 'node:fs';
 import test from 'node:test';
 import { assertColor, decodeVisual, pixel } from './images.ts';
 import { captureUiHistory } from '../../src/ui-capture.ts';
-import { startAttributionApp } from './attribution-app.ts';
+import { startAttributionApp, written } from './attribution-app.ts';
 
 const ROUTE = '/?long=1&ready=800';
 const FOOTER = 'src/attribution/Footer.tsx#Footer';
-
-// Writes go through the dev server's watcher; capturing before it reports them would see the source move mid-run.
-async function written(previewUrl: string, write: () => void): Promise<void> {
-  const generation = async () => (await (await fetch(new URL('/__rewindry/preview', previewUrl))).json() as { generation: number }).generation;
-  const before = await generation();
-  write();
-  const deadline = Date.now() + 5_000;
-  while (await generation() === before && Date.now() < deadline) await new Promise((done) => setTimeout(done, 100));
-  await new Promise((done) => setTimeout(done, 300));
-}
 
 test('viewport frames wait for readiness, freeze the clock, mask secrets and still crop components far below the fold', { timeout: 180_000 }, async () => {
   const app = await startAttributionApp(join(resolve('examples/vite-react'), 'node_modules'), 'ui-viewport-e2e', ROUTE);

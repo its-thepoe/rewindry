@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Plain page</title>
+    <!-- A static page with no React: declared screens still get a component lane from their selector. -->
+    <style>
+      body { margin: 0; font: 16px system-ui, sans-serif; }
+      main { display: flex; gap: 24px; padding: 24px; }
+      [data-archive='filters'] { width: 300px; height: 200px; background: #2e7d32; }
+      /* The sidebar only exists on wide screens. */
+      @media (max-width: 999px) { [data-archive='filters'] { display: none; } }
+    </style>
+  </head>
+  <body>
+    <main>
+      <aside data-archive="filters"></aside>
+      <section><h1>Search results</h1><p>Nothing here is rendered by React.</p></section>
+    </main>
+  </body>
+</html>

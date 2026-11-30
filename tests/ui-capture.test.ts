@@ -9,7 +9,7 @@ import { cropImage, decodePng, encodePng, type RgbaImage } from '../src/png.ts';
 import { WorkspaceStore, type UiState } from '../src/store.ts';
 import { parseCaptureConfig, profileFingerprint } from '../src/capture-config.ts';
 import { pixelDigest } from '../src/image-codec.ts';
-import { DEFAULT_RENDER_OPTIONS, PreviewUnavailableError, captureUiHistory, changedFiles, renderOptionsFor, type RenderOptions, normalizeProfiles, pickCropSources, selectStates, type CaptureProfile, type FrameRenderer, type RenderResult } from '../src/ui-capture.ts';
+import { DEFAULT_RENDER_OPTIONS, PreviewUnavailableError, captureUiHistory, changedFiles, renderOptionsFor, routeCovers, type RenderOptions, normalizeProfiles, pickCropSources, selectStates, type CaptureProfile, type FrameRenderer, type RenderResult } from '../src/ui-capture.ts';
 import { LANDING_SET, componentSetHash, type InteractionStep } from '../src/ui-states.ts';
 
 function solid(width: number, height: number, paint: (x: number, y: number) => [number, number, number]): RgbaImage {
@@ -124,7 +124,7 @@ test('per-screen capture keeps only real visual changes for screens and componen
     const options = { previewUrl: preview.url, appId: 'ui-test', profiles: [{ id: 'mobile', width: 20, height: 10, deviceScaleFactor: 2 }, { id: 'desktop', width: 20, height: 10 }], renderer: fakeRenderer(() => scene, calls) };
 
     const first = store.snapshot('baseline')!;
-    assert.deepEqual(await captureUiHistory(root, store, first, options), { states: 2, captured: 4, unchanged: 0, pathBroken: 0, failed: 0, skipped: 0, retired: 0 });
+    assert.deepEqual(await captureUiHistory(root, store, first, options), { states: 2, captured: 4, unchanged: 0, pathBroken: 0, failed: 0, skipped: 0, notApplicable: 0, retired: 0 });
     const landing = store.listUiStates().find((item) => item.componentSet === LANDING_SET)!;
     assert.equal(landing.origin, 'configured', 'the landing page gets history without any browser visit');
     assert.deepEqual(landing.components, ['src/App.tsx#App']);
@@ -135,7 +135,7 @@ test('per-screen capture keeps only real visual changes for screens and componen
     scene = { color: [255, 255, 255], dialogColor: [0, 0, 200] };
     const second = store.snapshot('unattributed_group')!;
     assert.deepEqual([...changedFiles(store, second)], ['src/ItemDialog.tsx']);
-    assert.deepEqual(await captureUiHistory(root, store, second, options), { states: 2, captured: 2, unchanged: 2, pathBroken: 0, failed: 0, skipped: 0, retired: 0 });
+    assert.deepEqual(await captureUiHistory(root, store, second, options), { states: 2, captured: 2, unchanged: 2, pathBroken: 0, failed: 0, skipped: 0, notApplicable: 0, retired: 0 });
 
     // A comment-only change re-renders identically: frames and crops point back to the earlier versions.
     writeFileSync(join(root, 'src', 'ItemDialog.tsx'), 'dialog v2 // comment');
@@ -215,7 +215,7 @@ test('per-screen capture keeps only real visual changes for screens and componen
     assert.ok(runs.every((run) => run.outcome !== 'running' && run.finishedAt));
     assert.equal(runs.filter((run) => run.captureMode === 'replayed').length, 3);
     assert.deepEqual(runs.find((run) => run.checkpointId === first.id)!.counts,
-      { captured: 4, unchanged: 0, broken: 0, failed: 0, skipped: 0, retired: 0 });
+      { captured: 4, unchanged: 0, broken: 0, failed: 0, skipped: 0, notApplicable: 0, retired: 0 });
   } finally {
     preview.server.close();
     rmSync(root, { recursive: true, force: true });
@@ -505,6 +505,7 @@ test('render options combine project noise and readiness with a declared screen'
   });
   assert.deepEqual(renderOptionsFor(config, config.screens[0]), {
     fullPage: true, mask: ['[data-live-clock]', '.avatar', '.card-number'], readiness: { selector: '[data-app-ready]', timeoutMs: 8000 }, freezeTime: '2026-01-01T09:00:00Z',
+    declaredId: 'billing',
   });
 });
 
@@ -676,6 +677,133 @@ test('the 256 MiB visual budget counts the encoded bytes that are actually store
     writeFileSync(join(root, 'src', 'App.tsx'), 'app v2');
     const withWebp = await captureUiHistory(root, store, store.snapshot('unattributed_group')!, { ...options, renderer: renderer(true) });
     assert.deepEqual([withWebp.captured, withWebp.failed], [1, 0], 'the smaller WebPs do');
+  } finally {
+    preview.server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('route rules cover a path and everything under it, ignoring the query string', () => {
+  assert.equal(routeCovers('/admin', '/admin'), true);
+  assert.equal(routeCovers('/admin', '/admin/users?tab=2'), true);
+  assert.equal(routeCovers('/admin/', '/admin/users'), true);
+  assert.equal(routeCovers('/admin', '/administrator'), false);
+  assert.equal(routeCovers('/admin', '/?next=/admin'), false);
+  assert.equal(routeCovers('/', '/'), true);
+  assert.equal(routeCovers('/', '/settings'), false, 'a rule for / covers only the home page');
+});
+
+test('declared screens are always captured, and declared gaps are not applicable instead of broken', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-declared-'));
+  const preview = await previewServer();
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v1');
+    writeFileSync(join(root, 'rewindry.capture.json'), JSON.stringify({
+      schemaVersion: 1,
+      profiles: [{ id: 'mobile', label: 'Mobile', width: 20, height: 10 }, { id: 'desktop', label: 'Desktop', width: 20, height: 10 }],
+      screens: [{ id: 'filters-sidebar', route: '/search', selector: "[data-archive='filters']", notApplicable: ['mobile'] }],
+      notApplicable: [{ route: '/admin', profiles: ['mobile'] }],
+    }));
+    const store = new WorkspaceStore(root);
+    store.initialize();
+    const admin = store.upsertUiState({ origin: 'learned', route: '/admin/users', path: [], componentSet: componentSetHash(['src/Admin.tsx#Admin']), components: ['src/Admin.tsx#Admin'] });
+    const calls: { route: string; profile: string; options?: RenderOptions }[] = [];
+    const renderer: FrameRenderer = {
+      async render(url, profile, path, options) {
+        calls.push({ route: new URL(url).pathname, profile: profile.id, options });
+        return fakeRenderer(() => ({ color: [255, 255, 255] }), []).render(url, profile, path, options);
+      },
+      async close() {},
+    };
+    const options = { previewUrl: preview.url, appId: 'ui-test', renderer };
+    const first = store.snapshot('baseline')!;
+    const summary = await captureUiHistory(root, store, first, options);
+    const declared = store.listUiStates().find((state) => state.declaredId === 'filters-sidebar')!;
+    assert.deepEqual([declared.origin, declared.route, declared.path], ['configured', '/search', []]);
+    // Mobile is never rendered for the desktop-only screen or for /admin/*; desktop is.
+    assert.deepEqual(calls.filter((call) => call.route !== '/').map((call) => `${call.route}@${call.profile}`).sort(), ['/admin/users@desktop', '/search@desktop']);
+    assert.deepEqual(calls.find((call) => call.route === '/search')!.options, {
+      fullPage: false, mask: [], readiness: { timeoutMs: 5000 }, declaredId: 'filters-sidebar', selector: "[data-archive='filters']",
+    });
+    assert.deepEqual([summary.captured, summary.notApplicable, summary.pathBroken], [4, 2, 0], 'landing ×2, the declared screen and /admin at desktop');
+    for (const state of [declared, admin]) {
+      assert.deepEqual(store.listScreenFrames(state.id).map((frame) => [frame.profileId, frame.status, frame.reasonCode, frame.reason, frame.imageDigest]),
+        [['desktop', 'captured', undefined, undefined, store.listScreenFrames(state.id, 'desktop')[0]!.imageDigest],
+          ['mobile', 'not_applicable', 'declared_not_applicable', 'Declared not applicable at Mobile', undefined]]);
+    }
+    assert.equal(store.listCaptureRuns()[0]!.counts.notApplicable, 2);
+
+    // Declared screens are captured on every update, even one that touches nothing they render, and come first:
+    // this edit changes App, which /admin renders (the fake page reports App everywhere), and /admin then does not fit.
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v2');
+    calls.length = 0;
+    await captureUiHistory(root, store, store.snapshot('unattributed_group')!, { ...options, maxFrames: 4 });
+    assert.deepEqual(calls.map((call) => `${call.route}@${call.profile}`), ['/@mobile', '/@desktop', '/search@desktop'], 'landing, then the declared screen, within budget');
+    // With a budget for two screens, the learned /admin screen is skipped: at desktop as skipped, at mobile still as not applicable.
+    const third = store.list().at(-1)!;
+    assert.deepEqual(store.listScreenFrames(admin.id).filter((frame) => frame.checkpointId === third.id).map((frame) => [frame.profileId, frame.status]),
+      [['desktop', 'skipped'], ['mobile', 'not_applicable']]);
+
+    // A screen removed from the file keeps its history but is no longer captured; its route can change while declared.
+    writeFileSync(join(root, 'rewindry.capture.json'), JSON.stringify({
+      schemaVersion: 1, profiles: [{ id: 'mobile', width: 20, height: 10 }, { id: 'desktop', width: 20, height: 10 }],
+      screens: [{ id: 'checkout', route: '/checkout/' }],
+    }));
+    calls.length = 0;
+    await captureUiHistory(root, store, store.snapshot('unattributed_group')!, options);
+    assert.equal(calls.some((call) => call.route === '/search'), false);
+    assert.equal(store.listScreenFrames(declared.id).length, 4, 'its history stays');
+    assert.equal(store.upsertDeclaredScreen('checkout', '/checkout/v2').id, store.listUiStates().find((state) => state.declaredId === 'checkout')!.id);
+  } finally {
+    preview.server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a gap is never filled with an older image, and not-applicable frames never count toward retirement', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-gaps-'));
+  const preview = await previewServer();
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v1');
+    writeFileSync(join(root, 'rewindry.capture.json'), JSON.stringify({
+      schemaVersion: 1, profiles: [{ id: 'mobile', width: 20, height: 10 }, { id: 'desktop', width: 20, height: 10 }],
+      notApplicable: [{ route: '/reports', profiles: ['mobile'] }, { route: '/wide', profiles: ['mobile'] }],
+    }));
+    const store = new WorkspaceStore(root);
+    store.initialize();
+    const path = [{ action: 'click', target: [{ by: 'role', role: 'button', name: 'Open', index: 0 }] }];
+    // Desktop-only screens: one whose path works, one whose path breaks after the first update.
+    const working = store.upsertUiState({ origin: 'learned', route: '/wide', path, componentSet: componentSetHash(['src/App.tsx#Wide']), components: ['src/App.tsx#Wide'] });
+    const breaking = store.upsertUiState({ origin: 'learned', route: '/reports', path, componentSet: componentSetHash(['src/App.tsx#Reports']), components: ['src/App.tsx#Reports'] });
+    let broken = false;
+    const renderer: FrameRenderer = {
+      async render(url, profile, steps, options) {
+        if (broken && new URL(url).pathname === '/reports') return { status: 'path_broken', reasonCode: 'click_path_failed', reason: 'Step 1 of 1: no recorded locator matched' };
+        return fakeRenderer(() => ({ color: [255, 255, 255] }), []).render(url, profile, steps, options);
+      },
+      async close() {},
+    };
+    const update = async (label: string) => {
+      writeFileSync(join(root, 'src', 'App.tsx'), label);
+      return captureUiHistory(root, store, store.snapshot('unattributed_group')!, { previewUrl: preview.url, appId: 'ui-test', renderer });
+    };
+    await update('app v2');
+    broken = true;
+    for (const label of ['app v3', 'app v4', 'app v5']) await update(label);
+
+    // The broken frames have no image; the last good one is only history, at its own iteration.
+    const reports = store.listScreenFrames(breaking.id, 'desktop');
+    assert.deepEqual(reports.map((frame) => [frame.status, frame.imageDigest !== undefined, frame.unchangedFrom]),
+      [['captured', true, undefined], ['path_broken', false, undefined], ['path_broken', false, undefined], ['path_broken', false, undefined]]);
+    assert.ok(reports.slice(1).every((frame) => frame.reasonCode === 'click_path_failed'));
+    // Mobile was not applicable throughout: that neither kept /reports alive nor made /wide look broken.
+    const retired = store.retiredStateIds();
+    assert.equal(retired.has(breaking.id), true, 'every attempted breakpoint failed three times');
+    assert.equal(retired.has(working.id), false);
+    assert.equal(store.listUiStates().find((state) => state.id === working.id)!.status, 'active');
+    assert.ok(store.listScreenFrames(working.id, 'mobile').every((frame) => frame.status === 'not_applicable'));
   } finally {
     preview.server.close();
     rmSync(root, { recursive: true, force: true });

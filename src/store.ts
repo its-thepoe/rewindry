@@ -50,6 +50,8 @@ export type UiState = {
   status: "active" | "path_broken";
   firstSeenAt: string;
   lastSeenAt: string;
+  // Set for screens declared in rewindry.capture.json `screens[]`.
+  declaredId?: string;
 };
 export type UiStateInput = {
   origin: UiStateOrigin; route: string; path: unknown[]; componentSet: string; components?: string[]; modules?: string[];
@@ -499,7 +501,27 @@ export class WorkspaceStore {
       components: JSON.parse(row.components_json!) as string[],
       modules: JSON.parse(row.modules_json!) as string[], status: row.status as UiState["status"],
       firstSeenAt: row.first_seen_at!, lastSeenAt: row.last_seen_at!,
+      ...(row.declared_id ? { declaredId: row.declared_id } : {}),
     }));
+  }
+
+  // A screen declared in rewindry.capture.json is identified by its id, not by what it renders: it keeps one
+  // history even when its route changes. Its component set is derived from the id so it never merges with a
+  // learned state. A screen later removed from the file keeps its row and history; it is simply not captured.
+  upsertDeclaredScreen(declaredId: string, route: string): UiState {
+    if (!PROFILE_ID.test(declaredId)) throw new Error("Invalid declared screen id");
+    if (typeof route !== "string" || !route.startsWith("/") || route.startsWith("//") || route.length > 2_048) throw new Error("Invalid UI state route");
+    const db = this.database();
+    const now = new Date().toISOString();
+    const existing = db.prepare("SELECT id FROM ui_states WHERE declared_id = ?").get(declaredId) as { id: string } | undefined;
+    if (existing) {
+      db.prepare("UPDATE ui_states SET route = ?, last_seen_at = ? WHERE id = ?").run(route, now, existing.id);
+    } else {
+      db.prepare(`INSERT INTO ui_states (id, origin, route, path_json, component_set, components_json, modules_json, status, first_seen_at, last_seen_at, declared_id)
+        VALUES (?, 'configured', ?, '[]', ?, '[]', '[]', 'active', ?, ?, ?)`)
+        .run(randomUUID(), route, sha256(`declared:${declaredId}`), now, now, declaredId);
+    }
+    return this.listUiStates().find((state) => state.declaredId === declaredId)!;
   }
 
   markUiStatePathBroken(id: string): void {

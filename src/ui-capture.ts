@@ -22,7 +22,11 @@ const MAX_SCROLL_SHOTS = 8;
 // document coordinates, so a crop from a document-scrolled shot subtracts it. Inner-container shots keep it 0.
 export type RenderShot = { png: Buffer; components: ComponentInstance[]; offsetY?: number };
 // How one screen is rendered: viewport or full-page frame, masked selectors, a readiness marker, a frozen clock.
-export type RenderOptions = { fullPage: boolean; mask: string[]; readiness: { selector?: string; timeoutMs: number }; freezeTime?: string };
+// A declared screen may name a `selector` that must be visible; it is cropped as the component `declared:<id>#<id>`.
+export type RenderOptions = {
+  fullPage: boolean; mask: string[]; readiness: { selector?: string; timeoutMs: number }; freezeTime?: string;
+  selector?: string; declaredId?: string;
+};
 export const DEFAULT_RENDER_OPTIONS: RenderOptions = Object.freeze({ fullPage: false, mask: [], readiness: { timeoutMs: 5_000 } });
 // `png` is the frame. When the page scrolls inside an inner container rather than the document,
 // `shots` holds further viewport screenshots at later scroll positions, used only for crops.
@@ -47,6 +51,8 @@ export type UiCaptureOptions = {
 };
 export type UiCaptureSummary = {
   states: number; captured: number; unchanged: number; pathBroken: number; failed: number; skipped: number;
+  // Frames not rendered because the screen was declared not applicable at that breakpoint.
+  notApplicable: number;
   // Learned screens left out because their path failed three live updates in a row. Counted, never rendered.
   retired: number;
 };
@@ -64,7 +70,22 @@ export function renderOptionsFor(config?: CaptureConfig, screen?: DeclaredScreen
     mask: [...new Set([...(config?.noise.mask ?? []), ...(screen?.mask ?? [])])],
     readiness: { ...(config?.readiness.selector ? { selector: config.readiness.selector } : {}), timeoutMs: config?.readiness.timeoutMs ?? 5_000 },
     ...(config?.noise.freezeTime ? { freezeTime: config.noise.freezeTime } : {}),
+    ...(screen ? { declaredId: screen.id } : {}),
+    ...(screen?.selector ? { selector: screen.selector } : {}),
   };
+}
+
+// A route rule covers its own path and everything under it; the query string and hash don't matter.
+export function routeCovers(ruleRoute: string, stateRoute: string): boolean {
+  const path = stateRoute.split(/[?#]/)[0]!;
+  const rule = ruleRoute.length > 1 ? ruleRoute.replace(/\/+$/, '') : ruleRoute;
+  return path === rule || (rule !== '/' && path.startsWith(`${rule}/`));
+}
+
+// Whether a profile was declared not applicable for a screen: by the declared screen itself or by a route rule.
+export function declaredNotApplicable(config: CaptureConfig | undefined, screen: DeclaredScreen | undefined, state: UiState, profileId: string): boolean {
+  return (screen?.notApplicable.includes(profileId) ?? false) ||
+    (config?.notApplicable ?? []).some((rule) => rule.profiles.includes(profileId) && routeCovers(rule.route, state.route));
 }
 
 // Files whose bytes differ from the previous checkpoint, including additions and deletions.
@@ -87,21 +108,27 @@ const componentFile = (key: string) => key.slice(0, key.lastIndexOf('#'));
 // change touches no known state (a global stylesheet, say), the most recently used states stand in.
 // Order within the budget: states that render a changed component, then states that only load a
 // changed module, each least recently rendered first, so states skipped by one update lead the next.
+// Pinned states (screens declared in rewindry.capture.json) are always selected right after the landing page,
+// and take the frame budget first.
 export function selectStates(states: UiState[], changed: Set<string>, landingId: string, maxStates: number,
-  lastRendered: Map<string, string> = new Map()): { selected: UiState[]; skipped: UiState[] } {
+  lastRendered: Map<string, string> = new Map(), pinnedIds: ReadonlySet<string> = new Set()): { selected: UiState[]; skipped: UiState[] } {
+  const pinned = states.filter((state) => pinnedIds.has(state.id) && state.id !== landingId);
+  const rest = states.filter((state) => !pinnedIds.has(state.id));
   const rendersChange = (state: UiState) => state.components.some((key) => changed.has(componentFile(key)));
   const loadsChange = (state: UiState) => state.modules.some((path) => changed.has(path));
-  const matched = states.filter((state) => state.id !== landingId && (rendersChange(state) || loadsChange(state)));
+  const matched = rest.filter((state) => state.id !== landingId && (rendersChange(state) || loadsChange(state)));
   const priority = (state: UiState) => rendersChange(state) ? 0 : 1;
   const rendered = (state: UiState) => lastRendered.get(state.id) ?? '';
   matched.sort((a, b) => priority(a) - priority(b) || rendered(a).localeCompare(rendered(b)));
   const landing = states.find((state) => state.id === landingId);
-  const ordered = matched.length ? matched : states.filter((state) => state.id !== landingId);
-  const candidates = [...(landing ? [landing] : []), ...ordered];
+  const ordered = matched.length ? matched : rest.filter((state) => state.id !== landingId);
+  const candidates = [...(landing ? [landing] : []), ...pinned, ...ordered];
+  const over = candidates.slice(maxStates);
   return {
     selected: candidates.slice(0, maxStates),
-    // Only states this change actually touched are reported as skipped; untouched ones simply wait.
-    skipped: matched.length ? candidates.slice(maxStates) : [],
+    // Only states this change actually touched (and declared screens, which always are) are reported as skipped;
+    // untouched ones simply wait.
+    skipped: matched.length ? over : over.filter((state) => pinnedIds.has(state.id)),
   };
 }
 
@@ -145,7 +172,7 @@ export async function captureUiHistory(root: string, store: WorkspaceStore, chec
     const summary = await renderUiHistory(root, store, checkpoint, options);
     store.finishCaptureRun(runId, 'completed', {
       captured: summary.captured, unchanged: summary.unchanged, broken: summary.pathBroken,
-      failed: summary.failed, skipped: summary.skipped, retired: summary.retired,
+      failed: summary.failed, skipped: summary.skipped, notApplicable: summary.notApplicable, retired: summary.retired,
     });
     return summary;
   } catch (error) {
@@ -158,13 +185,12 @@ export async function captureUiHistory(root: string, store: WorkspaceStore, chec
 }
 
 async function renderUiHistory(root: string, store: WorkspaceStore, checkpoint: Checkpoint, options: UiCaptureOptions): Promise<UiCaptureSummary> {
-  const summary: UiCaptureSummary = { states: 0, captured: 0, unchanged: 0, pathBroken: 0, failed: 0, skipped: 0, retired: 0 };
+  const summary: UiCaptureSummary = { states: 0, captured: 0, unchanged: 0, pathBroken: 0, failed: 0, skipped: 0, notApplicable: 0, retired: 0 };
   const base = localPreview(options.previewUrl);
   // Today's rewindry.capture.json, also for backfill: old code replayed at today's breakpoints stays comparable.
   const settings = resolveCaptureSettings(root, options.profiles);
   const profiles = settings.profiles;
-  // Learned screens use the project-wide settings; declared screens add their own (linked in Phase 6).
-  const renderOptions = renderOptionsFor(settings.config);
+  const config = settings.config;
   const route = options.route ?? '/';
   if (!route.startsWith('/')) throw new Error('Preview route must start with /');
   const maxStates = Math.max(1, Math.floor((options.maxFrames ?? MAX_FRAMES_PER_CHECKPOINT) / profiles.length));
@@ -173,12 +199,20 @@ async function renderUiHistory(root: string, store: WorkspaceStore, checkpoint: 
   if (!store.listUiStates().some((state) => state.route === route && state.componentSet === LANDING_SET)) {
     store.upsertUiState({ origin: 'configured', route, path: [], componentSet: LANDING_SET });
   }
-  // Screens whose path kept failing are left out until a browser visit relearns them; the landing page always stays.
+  // Declared screens are seeded from today's file and always captured. One removed from the file keeps its history
+  // but is no longer captured.
+  const declared = new Map((config?.screens ?? []).map((screen) => [store.upsertDeclaredScreen(screen.id, screen.route).id, screen]));
+  // Screens whose path kept failing are left out until a browser visit relearns them; the landing page and
+  // declared screens always stay.
   const retired = store.retiredStateIds();
-  const states = store.listUiStates().filter((state) => !retired.has(state.id) || state.componentSet === LANDING_SET);
-  summary.retired = retired.size - (states.filter((state) => retired.has(state.id)).length);
+  const all = store.listUiStates();
+  const states = all.filter((state) => (state.declaredId === undefined || declared.has(state.id)) &&
+    (!retired.has(state.id) || state.componentSet === LANDING_SET || declared.has(state.id)));
+  summary.retired = all.filter((state) => state.declaredId === undefined && state.componentSet !== LANDING_SET && retired.has(state.id)).length;
   const landing = states.find((state) => state.route === route && state.componentSet === LANDING_SET)!;
-  const { selected, skipped } = selectStates(states, changedFiles(store, checkpoint), landing.id, maxStates, store.lastRenderedTimes());
+  const { selected, skipped } = selectStates(states, changedFiles(store, checkpoint), landing.id, maxStates, store.lastRenderedTimes(), new Set(declared.keys()));
+  const optionsOf = (state: UiState) => renderOptionsFor(config, declared.get(state.id));
+  const notApplicable = (state: UiState, profile: CaptureProfile) => declaredNotApplicable(config, declared.get(state.id), state, profile.id);
   summary.states = selected.length;
 
   const sourceDigest = options.sourceDigest ?? (() => store.currentDigest());
@@ -189,13 +223,13 @@ async function renderUiHistory(root: string, store: WorkspaceStore, checkpoint: 
   if (before.appId !== options.appId) throw new PreviewUnavailableError('Preview app identity mismatch');
   if (sourceDigest() !== checkpoint.digest) throw new Error('Source moved before capture');
 
-  const renders: { state: UiState; profile: CaptureProfile; result: RenderResult }[] = [];
+  const renders: { state: UiState; profile: CaptureProfile; result: RenderResult | { status: 'not_applicable' } }[] = [];
   const renderer = options.renderer ?? await createFrameRenderer();
-  // Frames are the viewport unless a screen asks for the full page. The area is part of the lane, so v3-era
+  // Frames are the viewport unless a declared screen asks for the full page. The area is part of the lane, so
   // full-page frames and viewport frames are never compared as iterations of each other.
-  const area: CaptureArea = renderOptions.fullPage ? 'full_page' : 'viewport';
-  const laneOf = (profile: CaptureProfile) => profileFingerprint(profile, area);
-  const renderInfo = (profile: CaptureProfile): RenderInfo => ({
+  const areaOf = (state: UiState): CaptureArea => optionsOf(state).fullPage ? 'full_page' : 'viewport';
+  const laneOf = (profile: CaptureProfile, state: UiState) => profileFingerprint(profile, areaOf(state));
+  const renderInfo = (profile: CaptureProfile, area: CaptureArea): RenderInfo => ({
     width: profile.width, height: profile.height, dpr: profile.deviceScaleFactor, isMobile: profile.isMobile, hasTouch: profile.hasTouch, area,
     ...(renderer.browserVersion ? { browser: renderer.browserVersion } : {}), platform: `${process.platform}-${process.arch}`,
   });
@@ -207,9 +241,14 @@ async function renderUiHistory(root: string, store: WorkspaceStore, checkpoint: 
       const url = sameOrigin(start.route, base);
       for (const profile of profiles) {
         if (store.hasRenderedScreenFrame(checkpoint.id, state.id, profile.id)) continue;
+        // An intentional gap is recorded as such and never rendered.
+        if (notApplicable(state, profile)) {
+          renders.push({ state, profile, result: { status: 'not_applicable' } });
+          continue;
+        }
         renders.push({ state, profile, result: url
-          ? await renderer.render(url.toString(), profile, start.steps, renderOptions)
-          : { status: 'failed', reason: 'Screen route is not on the preview origin' } });
+          ? await renderer.render(url.toString(), profile, start.steps, optionsOf(state))
+          : { status: 'failed', reasonCode: 'route_error', reason: 'Screen route is not on the preview origin' } });
       }
     }
 
@@ -229,8 +268,13 @@ async function renderUiHistory(root: string, store: WorkspaceStore, checkpoint: 
     });
     let usedBytes = store.visualStorageBytes() + (existsSync(previews) ? previewUsage(previews) : 0);
     for (const { state, profile, result } of renders) {
-      const lane = laneOf(profile);
-      const frame = { checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, profileFingerprint: lane, captureMode, render: renderInfo(profile) };
+      const lane = laneOf(profile, state);
+      const frame = { checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, profileFingerprint: lane, captureMode, render: renderInfo(profile, areaOf(state)) };
+      if (result.status === 'not_applicable') {
+        store.recordScreenFrame({ ...frame, status: 'not_applicable', reasonCode: 'declared_not_applicable', reason: `Declared not applicable at ${profile.label}` });
+        summary.notApplicable++;
+        continue;
+      }
       if (result.status !== 'captured') {
         store.recordScreenFrame({ ...frame, status: result.status, reason: result.reason,
           reasonCode: result.reasonCode ?? (result.status === 'path_broken' ? 'click_path_failed' : 'other') });
@@ -305,23 +349,32 @@ async function renderUiHistory(root: string, store: WorkspaceStore, checkpoint: 
   }
   // Checkpoints are not always rendered in order (backfill runs after live capture), so each rendered series is
   // relinked: an image identical to the one before it in checkpoint order counts as unchanged.
-  for (const key of new Set(renders.map((item) => `${item.state.id}\n${item.profile.id}\n${laneOf(item.profile)}`))) {
+  for (const key of new Set(renders.filter((item) => item.result.status !== 'not_applicable')
+    .map((item) => `${item.state.id}\n${item.profile.id}\n${laneOf(item.profile, item.state)}`))) {
     const [stateId, profileId, lane] = key.split('\n') as [string, string, string];
     store.relinkScreenHistory(stateId, profileId, lane);
   }
   // A state is broken only if no profile could follow its path; a working profile keeps it active.
   // Status reflects the current app too, so only live captures mark paths broken or repaired.
   for (const state of captureMode === 'live' ? selected : []) {
-    const followed = renders.some((item) => item.state.id === state.id && item.result.status !== 'path_broken');
+    // A not-applicable frame is neither a success nor a failure of the path.
+    const followed = renders.some((item) => item.state.id === state.id && !['path_broken', 'not_applicable'].includes(item.result.status));
     if (brokenStates.has(state.id) && !followed) store.markUiStatePathBroken(state.id);
     else if (followed && state.status === 'path_broken') store.setUiStateStatus(state.id, 'active');
   }
   for (const state of skipped) {
     for (const profile of profiles) {
       if (store.hasRenderedScreenFrame(checkpoint.id, state.id, profile.id)) continue;
+      const frame = { checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, profileFingerprint: laneOf(profile, state),
+        render: renderInfo(profile, areaOf(state)), captureMode };
+      // A gap that was declared stays a declared gap, even when the update ran out of budget.
+      if (notApplicable(state, profile)) {
+        store.recordScreenFrame({ ...frame, status: 'not_applicable', reasonCode: 'declared_not_applicable', reason: `Declared not applicable at ${profile.label}` });
+        summary.notApplicable++;
+        continue;
+      }
       store.recordScreenFrame({
-        checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, profileFingerprint: laneOf(profile), render: renderInfo(profile),
-        status: 'skipped', reasonCode: 'over_budget', captureMode,
+        ...frame, status: 'skipped', reasonCode: 'over_budget',
         reason: `Over the ${options.maxFrames ?? MAX_FRAMES_PER_CHECKPOINT}-frame budget for one update`,
       });
       summary.skipped++;
@@ -409,7 +462,7 @@ const screenshot = (page: Page, settings: ShotSettings, fullPage = false) => pag
   mask: settings.mask.map((selector) => page.locator(selector)), maskColor: '#FF00FF',
 });
 
-async function scrollShots(page: Page, settings: ShotSettings & { fullPage: boolean }): Promise<RenderShot[]> {
+async function scrollShots(page: Page, settings: ShotSettings & { fullPage: boolean }, extra: ComponentInstance[] = []): Promise<RenderShot[]> {
   const scroller = await page.evaluate(FIND_SCROLLER_SCRIPT(settings.fullPage)) as { kind: 'document' | 'element'; scrollHeight: number; clientHeight: number } | null;
   if (!scroller) return [];
   const step = Math.max(1, Math.floor(scroller.clientHeight * 0.9));
@@ -423,7 +476,7 @@ async function scrollShots(page: Page, settings: ShotSettings & { fullPage: bool
     // The browser may clamp the scroll; the real position decides where boxes land in the shot.
     const offsetY = scroller.kind === 'document' ? await page.evaluate('window.scrollY') as number : 0;
     const map = await collectComponentMap(page).catch(() => ({ components: [] as ComponentInstance[] }));
-    shots.push({ png: await screenshot(page, settings), components: map.components, offsetY });
+    shots.push({ png: await screenshot(page, settings), components: [...map.components, ...extra], offsetY });
     if (top >= end) break;
   }
   await scrollTo(0);
@@ -471,7 +524,7 @@ export async function createFrameRenderer(): Promise<FrameRenderer> {
         const errors: string[] = [];
         page.on('pageerror', (error) => errors.push(error.message));
         const response = await page.goto(url, { waitUntil: 'networkidle', timeout: 10_000 });
-        if (!response?.ok()) return { status: 'failed', reason: `Preview page HTTP ${response?.status() ?? 'unknown'}` };
+        if (!response?.ok()) return { status: 'failed', reasonCode: 'route_error', reason: `Preview page HTTP ${response?.status() ?? 'unknown'}` };
         await settle(page);
         // A half-ready frame would show as a change that no code made, so a missing marker fails the frame.
         if (options.readiness.selector) {
@@ -482,20 +535,38 @@ export async function createFrameRenderer(): Promise<FrameRenderer> {
         }
         await page.evaluate(HIDE_WIDGET_SCRIPT);
         for (const [index, step] of path.entries()) {
-          if (!await perform(page, step)) return { status: 'path_broken', reason: `Step ${index + 1} of ${path.length}: no recorded locator matched` };
+          if (!await perform(page, step)) return { status: 'path_broken', reasonCode: 'click_path_failed', reason: `Step ${index + 1} of ${path.length}: no recorded locator matched` };
           await settle(page);
         }
-        if (errors.length) return { status: 'failed', reason: `Preview page error: ${errors[0]!.slice(0, 400)}` };
-        if (await page.locator('vite-error-overlay').count()) return { status: 'failed', reason: 'Vite compiler error overlay is visible' };
+        if (errors.length) return { status: 'failed', reasonCode: 'page_error', reason: `Preview page error: ${errors[0]!.slice(0, 400)}` };
+        if (await page.locator('vite-error-overlay').count()) return { status: 'failed', reasonCode: 'compiler_error', reason: 'Vite compiler error overlay is visible' };
         await page.evaluate(HIDE_WIDGET_SCRIPT);
+        // A declared element that is missing or hidden where it was not declared not applicable is a broken frame,
+        // never a silent blank: the reason says which, and how to mark an intended gap.
+        const target = options.selector ? page.locator(options.selector).first() : undefined;
+        if (target && options.selector) {
+          const shown = options.selector.slice(0, 200);
+          if (!await target.count()) return { status: 'path_broken', reasonCode: 'selector_missing', reason: `Selector ${shown} not found` };
+          if (!await target.isVisible()) {
+            return { status: 'path_broken', reasonCode: 'selector_missing', reason: `Selector ${shown} found but hidden at ${profile.label}; declare notApplicable if this is intended` };
+          }
+        }
         await page.evaluate('window.scrollTo(0, 0)');
         await settle(page);
         // Document coordinates at scroll 0 line up with the frame, viewport-sized or full-page.
         const map = await collectComponentMap(page).catch(() => ({ components: [] as ComponentInstance[] }));
+        // The declared element is cropped like a component, so it has a component lane even without React.
+        const box = target ? await target.boundingBox() : null;
+        const scroll = await page.evaluate('[window.scrollX, window.scrollY]') as [number, number];
+        const extra: ComponentInstance[] = box && box.width > 0 && box.height > 0 && options.declaredId ? [{
+          key: `declared:${options.declaredId}#${options.declaredId}`, file: `declared:${options.declaredId}`, component: options.declaredId, occurrence: 0,
+          box: { x: box.x + scroll[0], y: box.y + scroll[1], width: box.width, height: box.height },
+        }] : [];
         const png = await screenshot(page, options, options.fullPage);
-        return { status: 'captured', png, components: map.components, shots: await scrollShots(page, options) };
+        return { status: 'captured', png, components: [...map.components, ...extra], shots: await scrollShots(page, options, extra) };
       } catch (error) {
-        return { status: 'failed', reason: error instanceof Error ? error.message.slice(0, 400) : String(error).slice(0, 400) };
+        const timedOut = error instanceof Error && error.name === 'TimeoutError';
+        return { status: 'failed', reasonCode: timedOut ? 'timeout' : 'other', reason: error instanceof Error ? error.message.slice(0, 400) : String(error).slice(0, 400) };
       } finally {
         await context.close();
       }

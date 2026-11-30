@@ -24,6 +24,7 @@ export async function startAttributionApp(nodeModules: string, appId: string, ro
   const root = mkdtempSync(join(tmpdir(), 'rewindry-attribution-app-'));
   cpSync(join(example, 'src', 'attribution'), join(root, 'src', 'attribution'), { recursive: true });
   cpSync(join(example, 'attribution.html'), join(root, 'index.html'));
+  cpSync(join(example, 'plain.html'), join(root, 'plain.html'));
   cpSync(join(example, 'package.json'), join(root, 'package.json'));
   symlinkSync(nodeModules, join(root, 'node_modules'), 'dir');
   writeFileSync(join(root, 'vite.config.ts'), [
@@ -60,4 +61,14 @@ export async function startAttributionApp(nodeModules: string, appId: string, ro
       rmSync(root, { recursive: true, force: true });
     },
   };
+}
+
+// Writes go through the dev server's watcher; capturing before it reports them would see the source move mid-run.
+export async function written(previewUrl: string, write: () => void): Promise<void> {
+  const generation = async () => (await (await fetch(new URL('/__rewindry/preview', previewUrl))).json() as { generation: number }).generation;
+  const before = await generation();
+  write();
+  const deadline = Date.now() + 5_000;
+  while (await generation() === before && Date.now() < deadline) await new Promise((done) => setTimeout(done, 100));
+  await new Promise((done) => setTimeout(done, 300));
 }
