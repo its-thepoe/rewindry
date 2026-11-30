@@ -3,6 +3,8 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync
 import { createServer, createConnection, type Server, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { resolveCaptureSettings } from './capture-config.ts';
+import { screenHistoryStatus, type ScreenHistoryStatus } from './coverage.ts';
 import { RewindryRuntime } from './runtime.ts';
 import type { AgentEvent } from './turn-manager.ts';
 
@@ -22,6 +24,10 @@ export type DaemonStatus = {
   sourceBudgetBytes: number;
   observedWrites: number;
   diagnostics: string[];
+  // Present only when a preview is configured; older daemons omit it.
+  screenHistory?: ScreenHistoryStatus;
+  // Problems with rewindry.capture.json (invalid, or overriding local profiles), for doctor.
+  captureSettingsWarnings?: string[];
 };
 
 type Request = { action: 'status'; workspaceId?: string } | { action: 'event'; event: AgentEvent };
@@ -51,6 +57,20 @@ export function previewConfigured(root: string): boolean {
     const url = new URL(config.preview.url);
     return url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
   } catch { return false; }
+}
+
+// Screen capture reads these settings on every run; doctor reports problems before a run fails on them.
+export function captureSettingsWarnings(root: string): string[] {
+  let localProfiles: unknown;
+  try {
+    const config = JSON.parse(readFileSync(join(root, '.rewindry', 'config.json'), 'utf8')) as { preview?: { profiles?: unknown } };
+    localProfiles = config.preview?.profiles;
+  } catch { /* no local config: only the shared file and defaults apply */ }
+  try {
+    return resolveCaptureSettings(root, localProfiles).warnings;
+  } catch (error) {
+    return [`Screen capture settings are invalid: ${error instanceof Error ? error.message : String(error)}`];
+  }
 }
 
 export class LocalDaemon {
@@ -142,6 +162,7 @@ export class LocalDaemon {
       runtime.turns.captureFailure === 'source_budget_exceeded';
     const degraded = runtime.turns.captureFailure === 'snapshot_error' ||
       runtime.observer.diagnostics.some((entry) => entry.startsWith('watcher_error:') || entry.startsWith('rescan_error:'));
+    const visualConfigured = previewConfigured(root);
     return {
       workspaceId: runtime.workspaceId,
       root,
@@ -149,12 +170,13 @@ export class LocalDaemon {
       startedAt: this.startedAt,
       sourceCapture: storageFull ? 'paused_storage_full' : degraded ? 'degraded' : 'active',
       agentBoundaryCapture: 'unverified',
-      visualCapture: previewConfigured(root) ? 'configured_unverified' : 'unavailable',
+      visualCapture: visualConfigured ? 'configured_unverified' : 'unavailable',
       checkpointCount: runtime.store.list().length,
       sourceStorageBytes: runtime.store.sourceStorageBytes(),
       sourceBudgetBytes: runtime.store.sourceBudgetBytes(),
       observedWrites: runtime.observedWrites,
       diagnostics,
+      ...(visualConfigured ? { screenHistory: screenHistoryStatus(runtime.store), captureSettingsWarnings: captureSettingsWarnings(root) } : {}),
     };
   }
 

@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { cropImage, decodePng, encodePng, type RgbaImage } from '../src/png.ts';
 import { WorkspaceStore, type UiState } from '../src/store.ts';
-import { captureUiHistory, changedFiles, normalizeProfiles, pickCropSources, selectStates, type CaptureProfile, type FrameRenderer, type RenderResult } from '../src/ui-capture.ts';
+import { parseCaptureConfig, profileFingerprint } from '../src/capture-config.ts';
+import { DEFAULT_RENDER_OPTIONS, PreviewUnavailableError, captureUiHistory, changedFiles, renderOptionsFor, type RenderOptions, normalizeProfiles, pickCropSources, selectStates, type CaptureProfile, type FrameRenderer, type RenderResult } from '../src/ui-capture.ts';
 import { LANDING_SET, componentSetHash, type InteractionStep } from '../src/ui-states.ts';
 
 function solid(width: number, height: number, paint: (x: number, y: number) => [number, number, number]): RgbaImage {
@@ -32,7 +33,9 @@ test('PNG encode, decode and crop round-trip deterministically', () => {
 
 test('profiles default to mobile, tablet and desktop and reject invalid configuration', () => {
   assert.deepEqual(normalizeProfiles(undefined).map((profile) => [profile.id, profile.width, profile.deviceScaleFactor]),
-    [['mobile', 390, 2], ['tablet', 768, 2], ['desktop', 1280, 1]]);
+    [['mobile', 390, 1], ['tablet', 768, 1], ['desktop', 1440, 1]]);
+  assert.deepEqual(normalizeProfiles(undefined).map((profile) => [profile.height, profile.isMobile, profile.hasTouch, profile.userAgent]),
+    [[844, true, true, 'device:iPhone 13'], [1024, false, false, undefined], [900, false, false, undefined]]);
   assert.deepEqual(normalizeProfiles([{ id: 'watch', width: 200, height: 240 }])[0], {
     id: 'watch', label: 'watch', width: 200, height: 240, isMobile: false, hasTouch: false, deviceScaleFactor: 1,
   });
@@ -119,7 +122,7 @@ test('per-screen capture keeps only real visual changes for screens and componen
     const options = { previewUrl: preview.url, appId: 'ui-test', profiles: [{ id: 'mobile', width: 20, height: 10, deviceScaleFactor: 2 }, { id: 'desktop', width: 20, height: 10 }], renderer: fakeRenderer(() => scene, calls) };
 
     const first = store.snapshot('baseline')!;
-    assert.deepEqual(await captureUiHistory(root, store, first, options), { states: 2, captured: 4, unchanged: 0, pathBroken: 0, failed: 0, skipped: 0 });
+    assert.deepEqual(await captureUiHistory(root, store, first, options), { states: 2, captured: 4, unchanged: 0, pathBroken: 0, failed: 0, skipped: 0, retired: 0 });
     const landing = store.listUiStates().find((item) => item.componentSet === LANDING_SET)!;
     assert.equal(landing.origin, 'configured', 'the landing page gets history without any browser visit');
     assert.deepEqual(landing.components, ['src/App.tsx#App']);
@@ -130,7 +133,7 @@ test('per-screen capture keeps only real visual changes for screens and componen
     scene = { color: [255, 255, 255], dialogColor: [0, 0, 200] };
     const second = store.snapshot('unattributed_group')!;
     assert.deepEqual([...changedFiles(store, second)], ['src/ItemDialog.tsx']);
-    assert.deepEqual(await captureUiHistory(root, store, second, options), { states: 2, captured: 2, unchanged: 2, pathBroken: 0, failed: 0, skipped: 0 });
+    assert.deepEqual(await captureUiHistory(root, store, second, options), { states: 2, captured: 2, unchanged: 2, pathBroken: 0, failed: 0, skipped: 0, retired: 0 });
 
     // A comment-only change re-renders identically: frames and crops point back to the earlier versions.
     writeFileSync(join(root, 'src', 'ItemDialog.tsx'), 'dialog v2 // comment');
@@ -202,6 +205,15 @@ test('per-screen capture keeps only real visual changes for screens and componen
     };
     await assert.rejects(captureUiHistory(root, store, raced, { ...options, renderer: racing }), /Source moved during capture/);
     assert.equal(store.listScreenFrames(landing.id).some((frame) => frame.checkpointId === raced.id), false);
+    // ...but the attempt is on record, with its reason.
+    const racedRun = store.listCaptureRuns().find((run) => run.checkpointId === raced.id)!;
+    assert.deepEqual([racedRun.outcome, racedRun.reason, racedRun.captureMode], ['source_moved', 'Source moved during capture', 'live']);
+    // Every run in this test finished; replays are labelled as such.
+    const runs = store.listCaptureRuns();
+    assert.ok(runs.every((run) => run.outcome !== 'running' && run.finishedAt));
+    assert.equal(runs.filter((run) => run.captureMode === 'replayed').length, 3);
+    assert.deepEqual(runs.find((run) => run.checkpointId === first.id)!.counts,
+      { captured: 4, unchanged: 0, broken: 0, failed: 0, skipped: 0, retired: 0 });
   } finally {
     preview.server.close();
     rmSync(root, { recursive: true, force: true });
@@ -277,8 +289,12 @@ test('a screen whose path failed in three live updates in a row is retired until
     assert.deepEqual([...store.retiredStateIds()], [dialog.id]);
     // Retired: not rendered, not skipped, and the landing page still is.
     const retired = await update('dialog v5');
-    assert.deepEqual([retired.pathBroken, retired.skipped], [0, 0]);
+    assert.deepEqual([retired.pathBroken, retired.skipped, retired.retired], [0, 0, 1]);
     assert.deepEqual(calls, ['/@mobile']);
+    // Counted on the run so the gap is visible, but no frame row is written for the retired screen.
+    const retiredCheckpoint = store.list().at(-1)!.id;
+    assert.equal(store.listCaptureRuns()[0]!.counts.retired, 1);
+    assert.equal(store.listScreenFrames(dialog.id).some((frame) => frame.checkpointId === retiredCheckpoint), false);
     assert.equal(store.listUiStates().find((state) => state.id === dialog.id)!.status, 'path_broken');
 
     // Visiting the screen again relearns a working path; it is captured on the next update.
@@ -328,7 +344,7 @@ test('identical images rendered out of checkpoint order are relinked, so backfil
       [null, null, null, 2]);
     assert.deepEqual(store.listComponentVersions('src/App.tsx#App', 'mobile').filter((version) => version.stateId === dialog.id)
       .map((version) => version.unchangedFrom ? ids.indexOf(version.unchangedFrom) : null), [null, null, null, 2], 'App\'s crop includes the dialog');
-    assert.equal(store.relinkScreenHistory(dialog.id, 'mobile'), 0, 'relinking again changes nothing');
+    assert.equal(store.relinkScreenHistory(dialog.id, 'mobile', 'v3:mobile'), 0, 'relinking again changes nothing');
   } finally {
     preview.server.close();
     rmSync(root, { recursive: true, force: true });
@@ -383,6 +399,152 @@ test('inner-scroller shots and React 18 absolute paths feed crops with project-r
     assert.deepEqual(board[0]!.box, { x: 0, y: 2, width: 10, height: 6 }, 'box is recorded in the shot it was cropped from');
     const crop = decodePng(store.readVisual(board[0]!.cropDigest));
     assert.deepEqual([crop.width, crop.height, ...crop.data.subarray(0, 3)], [10, 6, 0, 120, 0]);
+  } finally {
+    preview.server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a dev server that is down or serving another app leaves a preview-unavailable run and no frames', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-down-'));
+  const preview = await previewServer();
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v1');
+    const store = new WorkspaceStore(root);
+    store.initialize();
+    const checkpoint = store.snapshot('baseline')!;
+    const calls: string[] = [];
+    const renderer = fakeRenderer(() => ({ color: [255, 255, 255] }), calls);
+    const profiles = [{ id: 'mobile', width: 20, height: 10 }];
+
+    // Another app on the configured port.
+    await assert.rejects(captureUiHistory(root, store, checkpoint, { previewUrl: preview.url, appId: 'someone-else', profiles, renderer }),
+      (error: unknown) => error instanceof PreviewUnavailableError && /identity mismatch/.test(error.message));
+    // Nothing listening any more.
+    await new Promise<void>((done) => preview.server.close(() => done()));
+    await assert.rejects(captureUiHistory(root, store, checkpoint, { previewUrl: preview.url, appId: 'ui-test', profiles, renderer }),
+      (error: unknown) => error instanceof PreviewUnavailableError && error.message === `Dev server not reachable at ${new URL(preview.url).origin}`);
+
+    assert.deepEqual(calls, []);
+    assert.deepEqual(store.listUiStates().flatMap((state) => store.listScreenFrames(state.id)), []);
+    assert.deepEqual(store.listCaptureRuns().map((run) => [run.checkpointId, run.outcome, run.counts]),
+      [[checkpoint.id, 'preview_unavailable', {}], [checkpoint.id, 'preview_unavailable', {}]]);
+  } finally {
+    preview.server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('changing a profile setting starts a new lane: identical pixels are a new capture, not unchanged', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-lanes-'));
+  const preview = await previewServer();
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v1');
+    const store = new WorkspaceStore(root);
+    store.initialize();
+    const calls: string[] = [];
+    // The fake page is the same 20x10 image at any viewport, so only the lane can tell the runs apart.
+    const renderer = { ...fakeRenderer(() => ({ color: [255, 255, 255] }), calls), browserVersion: 'chromium 999.0' };
+    // The file is part of each snapshot, so it is written before the checkpoint it applies to.
+    const settings = (width: number) => writeFileSync(join(root, 'rewindry.capture.json'), JSON.stringify({ schemaVersion: 1, profiles: [{ id: 'desktop', width, height: 10 }] }));
+    const capture = (checkpoint: { id: string }) => {
+      return captureUiHistory(root, store, store.list().find((item) => item.id === checkpoint.id)!,
+        // The shared file wins over these local profiles.
+        { previewUrl: preview.url, appId: 'ui-test', profiles: [{ id: 'desktop', width: 99, height: 99 }], renderer });
+    };
+    settings(20);
+    const first = store.snapshot('baseline')!;
+    assert.equal((await capture(first)).captured, 1);
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v2');
+    settings(24);
+    const second = store.snapshot('unattributed_group')!;
+    assert.deepEqual(second.files.map((file) => file.path).sort(), ['rewindry.capture.json', 'src/App.tsx'], 'the capture file is saved with each checkpoint');
+    assert.match(store.readFile(second.id, 'rewindry.capture.json').toString(), /"width":24/);
+    const summary = await capture(second);
+    assert.deepEqual([summary.captured, summary.unchanged], [1, 0]);
+
+    const landing = store.listUiStates()[0]!;
+    const frames = store.listScreenFrames(landing.id, 'desktop');
+    const lane = (width: number) => profileFingerprint({ id: 'desktop', label: 'desktop', width, height: 10, isMobile: false, hasTouch: false, deviceScaleFactor: 1 }, 'viewport');
+    assert.deepEqual(frames.map((frame) => [frame.status, frame.profileFingerprint]), [['captured', lane(20)], ['captured', lane(24)]]);
+    assert.deepEqual(frames[1]!.render, { width: 24, height: 10, dpr: 1, isMobile: false, hasTouch: false, area: 'viewport', browser: 'chromium 999.0',
+      platform: `${process.platform}-${process.arch}` });
+
+    // Back to the first settings: that lane continues, and the identical image is unchanged from its own lane's frame.
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v3');
+    settings(20);
+    const third = store.snapshot('unattributed_group')!;
+    assert.deepEqual([(await capture(third)).unchanged], [1]);
+    assert.deepEqual(store.listScreenFrames(landing.id, 'desktop').at(-1)!.unchangedFrom, first.id);
+
+    // A broken shared file fails the run with its reason instead of falling back to other settings.
+    writeFileSync(join(root, 'rewindry.capture.json'), JSON.stringify({ schemaVersion: 1, profiles: [{ id: 'desktop', width: 20, height: 10, dpi: 2 }] }));
+    const fourth = store.snapshot('unattributed_group')!;
+    await assert.rejects(captureUiHistory(root, store, fourth, { previewUrl: preview.url, appId: 'ui-test', renderer }), /Unknown key "dpi"/);
+    assert.deepEqual(store.listCaptureRuns()[0]!.outcome, 'error');
+  } finally {
+    preview.server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('render options combine project noise and readiness with a declared screen', () => {
+  assert.deepEqual(renderOptionsFor(), { fullPage: false, mask: [], readiness: { timeoutMs: 5000 } });
+  assert.deepEqual(renderOptionsFor(), { ...DEFAULT_RENDER_OPTIONS, readiness: { ...DEFAULT_RENDER_OPTIONS.readiness } });
+  const config = parseCaptureConfig({
+    schemaVersion: 1, readiness: { selector: '[data-app-ready]', timeoutMs: 8000 },
+    noise: { freezeTime: '2026-01-01T09:00:00Z', mask: ['[data-live-clock]', '.avatar'] },
+    screens: [{ id: 'billing', route: '/settings/billing', fullPage: true, mask: ['.card-number', '.avatar'] }],
+  });
+  assert.deepEqual(renderOptionsFor(config), {
+    fullPage: false, mask: ['[data-live-clock]', '.avatar'], readiness: { selector: '[data-app-ready]', timeoutMs: 8000 }, freezeTime: '2026-01-01T09:00:00Z',
+  });
+  assert.deepEqual(renderOptionsFor(config, config.screens[0]), {
+    fullPage: true, mask: ['[data-live-clock]', '.avatar', '.card-number'], readiness: { selector: '[data-app-ready]', timeoutMs: 8000 }, freezeTime: '2026-01-01T09:00:00Z',
+  });
+});
+
+test('a component below the viewport is cropped from the document-scrolled shot, shifted by its scroll offset', async () => {
+  // Boxes are document coordinates: the component is at y=15..19 on a 10 px tall viewport. The second shot was taken
+  // with the document scrolled to 12, so the component is at rows 3..6 of that image.
+  const shots = [
+    { image: { width: 20, height: 10 }, components: [{ key: 'a#Below', file: 'a', component: 'Below', occurrence: 0, box: { x: 2, y: 15, width: 4, height: 4 } }], offsetY: 0 },
+    { image: { width: 20, height: 10 }, components: [{ key: 'a#Below', file: 'a', component: 'Below', occurrence: 0, box: { x: 2, y: 15, width: 4, height: 4 } }], offsetY: 12 },
+  ];
+  assert.deepEqual(pickCropSources(shots, 1).map((item) => item.shot), [1]);
+  assert.deepEqual(pickCropSources(shots, 2).map((item) => [item.shot, item.box.y]), [[1, 15]], 'the stored box stays in document coordinates');
+  // Half visible at offset 8 (rows 7..9), wholly visible at offset 12: the whole one wins.
+  assert.deepEqual(pickCropSources([{ ...shots[1]!, offsetY: 8 }, shots[1]!], 1).map((item) => item.shot), [1]);
+
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-offset-'));
+  const preview = await previewServer();
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'App.tsx'), 'app v1');
+    const store = new WorkspaceStore(root);
+    store.initialize();
+    const received: (RenderOptions | undefined)[] = [];
+    const below = { key: 'src/App.tsx#Below', file: 'src/App.tsx', component: 'Below', occurrence: 0, box: { x: 2, y: 15, width: 4, height: 4 } };
+    const renderer: FrameRenderer = {
+      async render(_url, _profile, _path, options) {
+        received.push(options);
+        const frame = encodePng(solid(20, 10, () => [255, 255, 255]));
+        // Rows 3..6, columns 2..5 of the scrolled shot are red: exactly the component.
+        const scrolled = encodePng(solid(20, 10, (x, y) => x >= 2 && x < 6 && y >= 3 && y < 7 ? [255, 0, 0] : [0, 0, 255]));
+        return { status: 'captured', png: frame, components: [below], shots: [{ png: scrolled, components: [below], offsetY: 12 }] };
+      },
+      async close() {},
+    };
+    const checkpoint = store.snapshot('baseline')!;
+    await captureUiHistory(root, store, checkpoint, { previewUrl: preview.url, appId: 'ui-test', profiles: [{ id: 'mobile', width: 20, height: 10 }], renderer });
+    const [version] = store.listComponentVersions('src/App.tsx#Below');
+    const crop = decodePng(store.readVisual(version!.cropDigest));
+    assert.deepEqual([crop.width, crop.height], [4, 4]);
+    assert.ok([...Array(16).keys()].every((index) => [...crop.data.subarray(index * 4, index * 4 + 3)].join() === '255,0,0'), 'the crop is the red component only');
+    assert.deepEqual(received, [{ fullPage: false, mask: [], readiness: { timeoutMs: 5000 } }], 'learned screens get the project-wide render options');
+    assert.equal(store.listScreenFrames(store.listUiStates()[0]!.id)[0]!.render?.area, 'viewport');
   } finally {
     preview.server.close();
     rmSync(root, { recursive: true, force: true });

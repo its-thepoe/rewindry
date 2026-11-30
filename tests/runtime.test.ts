@@ -4,7 +4,11 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { encodePng } from '../src/png.ts';
 import { RewindryRuntime } from '../src/runtime.ts';
+import { WorkspaceStore } from '../src/store.ts';
+import type { FrameRenderer } from '../src/ui-capture.ts';
 import type { AgentEvent } from '../src/turn-manager.ts';
 
 async function until(condition: () => boolean, label: string): Promise<void> {
@@ -180,6 +184,68 @@ test('only a finalized changed turn queues one screenshot attempt', async () => 
     assert.equal([...runtime.captureResults.values()][0]?.status, 'captured');
     runtime.ingest(makeEvent('outer_turn_finished', 'finish'));
     assert.equal(captures, 1);
+  } finally {
+    await runtime.close();
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a failed thumbnail no longer skips screen history, and every screen attempt is on record', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ungated-'));
+  mkdirSync(join(root, 'src'));
+  writeFileSync(join(root, 'src', 'app.ts'), 'baseline');
+  const server = createServer((_request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ appId: 'fixture', serverId: 'server', generation: 1, readiness: 'unverified' }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  // A run a stopped daemon left open, from before this runtime started.
+  const earlier = new WorkspaceStore(root);
+  earlier.initialize();
+  const stale = earlier.beginCaptureRun(earlier.snapshot('baseline')!.id, 'live');
+  const db = new DatabaseSync(join(root, '.rewindry', 'index.sqlite'));
+  db.prepare('UPDATE capture_runs SET started_at = ? WHERE id = ?').run(new Date(Date.now() - 60 * 60_000).toISOString(), stale);
+  db.close();
+
+  const rendered: string[] = [];
+  const renderer: FrameRenderer = {
+    async render(_url, profile) {
+      rendered.push(profile.id);
+      return { status: 'captured', png: encodePng({ width: 4, height: 2, data: Buffer.alloc(32, 255) }), components: [] };
+    },
+    async close() {},
+  };
+  const runtime = new RewindryRuntime(root, {
+    manualQuietMs: 100, settleMs: 50, rescanIntervalMs: 100,
+    preview: {
+      url: `http://127.0.0.1:${address.port}/`, appId: 'fixture',
+      capturePage: async () => { throw new Error('thumbnail browser crashed'); },
+      uiRenderer: renderer, profiles: [{ id: 'mobile', width: 4, height: 2 }],
+    },
+  });
+  try {
+    await runtime.start();
+    assert.deepEqual(runtime.store.listCaptureRuns().map((run) => [run.id, run.outcome, run.reason]),
+      [[stale, 'error', 'Interrupted (daemon stopped)']]);
+    writeFileSync(join(root, 'src', 'app.ts'), 'changed');
+    const checkpoint = runtime.store.snapshot('unattributed_group')!;
+    const record = await runtime.queueCapture(checkpoint);
+    assert.notEqual(record?.status, 'captured', 'the legacy thumbnail failed');
+    await runtime.uiHistoryIdle();
+    assert.deepEqual(rendered, ['mobile']);
+    const summary = runtime.uiCaptureResults.get(checkpoint.id);
+    assert.ok(summary && !(summary instanceof Error) && summary.captured === 1);
+    const landing = runtime.store.listUiStates()[0]!;
+    assert.equal(runtime.store.listScreenFrames(landing.id).at(-1)?.checkpointId, checkpoint.id);
+    assert.deepEqual(runtime.store.listCaptureRuns().filter((run) => run.checkpointId === checkpoint.id).map((run) => run.outcome), ['completed']);
+
+    // The source-only retry does not start a second screen run for the same checkpoint.
+    await runtime.queueCapture(checkpoint, true);
+    await runtime.uiHistoryIdle();
+    assert.equal(runtime.store.listCaptureRuns().filter((run) => run.checkpointId === checkpoint.id).length, 1);
   } finally {
     await runtime.close();
     server.close();

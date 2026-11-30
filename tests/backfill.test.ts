@@ -270,7 +270,7 @@ test('backfill replays learned screens against each checkpoint\'s saved files, l
       captureUi: async (_root, _store, checkpoint, options) => {
         calls.push({ checkpointId: checkpoint.id, digest: options.sourceDigest!(), options: { ...options, sourceDigest: undefined } });
         if (checkpoint.id === second.id) throw new Error('Preview app identity mismatch');
-        return { states: 2, captured: 4, unchanged: 1, pathBroken: 1, failed: 0, skipped: 0 };
+        return { states: 2, captured: 4, unchanged: 1, pathBroken: 1, failed: 0, skipped: 0, retired: 0 };
       },
     });
     assert.deepEqual(calls.map((call) => call.checkpointId), [first.id, second.id]);

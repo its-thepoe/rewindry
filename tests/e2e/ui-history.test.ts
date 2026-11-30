@@ -116,17 +116,22 @@ test('a dialog learned once keeps its own per-breakpoint history after the brows
       assert.equal(runtime.store.listComponentVersions(WELCOME, profile).some((version) => version.stateId === dialogState.id), false);
     }
 
-    // Crops are the dialog itself, in device pixels, with the edited background.
+    // Crops are the dialog itself, in device pixels (all default profiles are DPR 1), with the edited background.
     const mobile = runtime.store.listComponentVersions(DIALOG, 'mobile').find((version) => version.stateId === dialogState.id && !version.unchangedFrom)!;
     const desktop = runtime.store.listComponentVersions(DIALOG, 'desktop').find((version) => version.stateId === dialogState.id && !version.unchangedFrom)!;
     const mobileCrop = decodePng(runtime.store.readVisual(mobile.cropDigest));
     const desktopCrop = decodePng(runtime.store.readVisual(desktop.cropDigest));
-    assert.deepEqual([mobileCrop.width, mobileCrop.height], [Math.round(mobile.box.width * 2), Math.round(mobile.box.height * 2)]);
+    assert.deepEqual([mobileCrop.width, mobileCrop.height], [Math.round(mobile.box.width), Math.round(mobile.box.height)]);
     assert.deepEqual([desktopCrop.width, desktopCrop.height], [Math.round(desktop.box.width), Math.round(desktop.box.height)]);
     const pixel = (image: ReturnType<typeof decodePng>, x: number, y: number) => [...image.data.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 3)];
     assert.deepEqual(pixel(desktopCrop, 8, desktopCrop.height - 4), [0xfd, 0xe6, 0x8a]);
-    const frame = decodePng(runtime.store.readVisual(runtime.store.listScreenFrames(dialogState.id, 'mobile')[0]!.imageDigest!));
-    assert.equal(frame.width, 780, 'mobile frames render at 390 CSS px × 2');
+    for (const [profile, width] of [['mobile', 390], ['tablet', 768], ['desktop', 1440]] as const) {
+      const [first] = runtime.store.listScreenFrames(dialogState.id, profile);
+      assert.equal(decodePng(runtime.store.readVisual(first!.imageDigest!)).width, width, `${profile} frames render at ${width} CSS px × 1`);
+      assert.deepEqual([first!.render?.width, first!.render?.dpr, first!.render?.area], [width, 1, 'viewport']);
+      assert.match(first!.render?.browser ?? '', /^chromium \d+/);
+      assert.match(first!.profileFingerprint, /^[a-f0-9]{16}$/);
+    }
 
     // The history browser: component, screen and screen-at-breakpoint zoom over the same captures.
     const viewer = new ViewerServer(root, runtime.store);
@@ -194,7 +199,7 @@ test('a dialog learned once keeps its own per-breakpoint history after the brows
         await page.waitForFunction(() => document.querySelectorAll('.filmstrip .frame').length === 2);
         assert.match(await page.locator('.filmstrip .frame small').first().innerText(), /^Desktop/);
         const screenImage = await page.locator('.stage-items img').evaluate((image: HTMLImageElement) => image.complete ? image.naturalWidth : new Promise((done) => { image.onload = () => done(image.naturalWidth); }));
-        assert.equal(screenImage, 1280, 'screen zoom shows the full desktop frame');
+        assert.equal(screenImage, 1440, 'screen zoom shows the full desktop frame');
 
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
         assert.equal(overflow, 0, `no horizontal page scroll at ${viewport.width}px`);

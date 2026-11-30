@@ -5,34 +5,34 @@ import type { Browser, Page } from 'playwright';
 import { identity, localPreview, previewUsage } from './capture.ts';
 import { collectComponentMap, type ComponentInstance } from './component-map.ts';
 import { cropImage, decodePng, encodePng } from './png.ts';
-import type { Checkpoint, ComponentVersionInput, UiState, WorkspaceStore } from './store.ts';
+import { profileFingerprint, resolveCaptureSettings, resolveUserAgent, type CaptureArea, type CaptureConfig, type CaptureProfile, type DeclaredScreen } from './capture-config.ts';
+import { type Checkpoint, type ReasonCode, type RenderInfo, type ComponentVersionInput, type UiState, type WorkspaceStore } from './store.ts';
 import { LANDING_SET, projectRelativeKey, replayStart, type InteractionStep, type Locator } from './ui-states.ts';
 
-export type CaptureProfile = {
-  id: string; label: string; width: number; height: number; isMobile: boolean; hasTouch: boolean; deviceScaleFactor: number;
-};
-export const DEFAULT_PROFILES: CaptureProfile[] = [
-  { id: 'mobile', label: 'Mobile', width: 390, height: 844, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
-  { id: 'tablet', label: 'Tablet', width: 768, height: 1024, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
-  { id: 'desktop', label: 'Desktop', width: 1280, height: 800, isMobile: false, hasTouch: false, deviceScaleFactor: 1 },
-];
+// Profiles, their defaults and the lane fingerprint live in capture-config.ts; re-exported for older imports.
+export { DEFAULT_PROFILES, normalizeProfiles, profileFingerprint, type CaptureProfile } from './capture-config.ts';
 export const MAX_FRAMES_PER_CHECKPOINT = 36;
-const MAX_PROFILES = 6;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_VISUAL_BYTES = 256 * 1024 * 1024;
 const MAX_COMPONENTS_PER_FRAME = 400;
 const MAX_SCROLL_SHOTS = 8;
-const PROFILE_ID = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
-export type RenderShot = { png: Buffer; components: ComponentInstance[] };
+// `offsetY` is how far the document was scrolled (CSS px) when the shot was taken. Component boxes are in
+// document coordinates, so a crop from a document-scrolled shot subtracts it. Inner-container shots keep it 0.
+export type RenderShot = { png: Buffer; components: ComponentInstance[]; offsetY?: number };
+// How one screen is rendered: viewport or full-page frame, masked selectors, a readiness marker, a frozen clock.
+export type RenderOptions = { fullPage: boolean; mask: string[]; readiness: { selector?: string; timeoutMs: number }; freezeTime?: string };
+export const DEFAULT_RENDER_OPTIONS: RenderOptions = Object.freeze({ fullPage: false, mask: [], readiness: { timeoutMs: 5_000 } });
 // `png` is the frame. When the page scrolls inside an inner container rather than the document,
 // `shots` holds further viewport screenshots at later scroll positions, used only for crops.
 export type RenderResult =
   | { status: 'captured'; png: Buffer; components: ComponentInstance[]; shots?: RenderShot[] }
-  | { status: 'path_broken' | 'failed'; reason: string };
+  | { status: 'path_broken' | 'failed'; reason: string; reasonCode?: ReasonCode };
 export type FrameRenderer = {
-  render(url: string, profile: CaptureProfile, path: InteractionStep[]): Promise<RenderResult>;
+  render(url: string, profile: CaptureProfile, path: InteractionStep[], options?: RenderOptions): Promise<RenderResult>;
   close(): Promise<void>;
+  // Recorded with each frame (not part of the lane), so a renderer upgrade can be pointed out later.
+  browserVersion?: string;
 };
 export type UiCaptureOptions = {
   previewUrl: string; appId: string; route?: string; profiles?: unknown; renderer?: FrameRenderer; maxFrames?: number;
@@ -44,36 +44,24 @@ export type UiCaptureOptions = {
 };
 export type UiCaptureSummary = {
   states: number; captured: number; unchanged: number; pathBroken: number; failed: number; skipped: number;
+  // Learned screens left out because their path failed three live updates in a row. Counted, never rendered.
+  retired: number;
 };
 
-export function normalizeProfiles(value: unknown): CaptureProfile[] {
-  if (value === undefined) return DEFAULT_PROFILES;
-  if (!Array.isArray(value) || !value.length || value.length > MAX_PROFILES) throw new Error(`Preview profiles must be 1 to ${MAX_PROFILES} entries`);
-  const ids = new Set<string>();
-  return value.map((item, index) => {
-    const profile = item as Partial<CaptureProfile> | null;
-    if (!profile || typeof profile !== 'object' || typeof profile.id !== 'string' || !PROFILE_ID.test(profile.id) || ids.has(profile.id)) {
-      throw new Error(`Invalid preview profile ID at index ${index}`);
-    }
-    ids.add(profile.id);
-    const label = profile.label ?? profile.id;
-    if (typeof label !== 'string' || !label || label.length > 64) throw new Error(`Invalid label for profile ${profile.id}`);
-    for (const dimension of ['width', 'height'] as const) {
-      const size = profile[dimension];
-      if (!Number.isSafeInteger(size) || size! < 1 || size! > 4_096) throw new Error(`Invalid ${dimension} for profile ${profile.id}`);
-    }
-    const deviceScaleFactor = profile.deviceScaleFactor ?? 1;
-    if (!Number.isSafeInteger(deviceScaleFactor) || deviceScaleFactor < 1 || deviceScaleFactor > 3) {
-      throw new Error(`Invalid deviceScaleFactor for profile ${profile.id}`);
-    }
-    for (const flag of ['isMobile', 'hasTouch'] as const) {
-      if (profile[flag] !== undefined && typeof profile[flag] !== 'boolean') throw new Error(`Invalid ${flag} for profile ${profile.id}`);
-    }
-    return {
-      id: profile.id, label, width: profile.width!, height: profile.height!,
-      isMobile: profile.isMobile === true, hasTouch: profile.hasTouch === true, deviceScaleFactor,
-    };
-  });
+// The dev server could not be asked who it is, or another app answered. The run is recorded as
+// `preview_unavailable` rather than as a capture error.
+export class PreviewUnavailableError extends Error {}
+const SOURCE_MOVED = /^Source moved (?:before|during) capture$/;
+
+// Render settings for one screen: the project-wide noise and readiness settings, plus a declared screen's own
+// full-page choice and extra masks. Masked areas are painted over, so changes inside them never show as changes.
+export function renderOptionsFor(config?: CaptureConfig, screen?: DeclaredScreen): RenderOptions {
+  return {
+    fullPage: screen?.fullPage === true,
+    mask: [...new Set([...(config?.noise.mask ?? []), ...(screen?.mask ?? [])])],
+    readiness: { ...(config?.readiness.selector ? { selector: config.readiness.selector } : {}), timeoutMs: config?.readiness.timeoutMs ?? 5_000 },
+    ...(config?.noise.freezeTime ? { freezeTime: config.noise.freezeTime } : {}),
+  };
 }
 
 // Files whose bytes differ from the previous checkpoint, including additions and deletions.
@@ -118,17 +106,19 @@ const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex
 
 // For each component instance, the first screenshot that shows all of it; otherwise the one
 // showing the most of it. Instances keep the frame's order, then any seen only after scrolling.
-export function pickCropSources(shots: { image: { width: number; height: number }; components: ComponentInstance[] }[], scale: number): (ComponentInstance & { shot: number })[] {
-  const visible = (box: ComponentInstance['box'], image: { width: number; height: number }) => {
+// Boxes are document coordinates; a shot taken with the document scrolled shows them `offsetY` higher.
+export function pickCropSources(shots: { image: { width: number; height: number }; components: ComponentInstance[]; offsetY?: number }[], scale: number): (ComponentInstance & { shot: number })[] {
+  const visible = (box: ComponentInstance['box'], image: { width: number; height: number }, offsetY: number) => {
+    const top = box.y - offsetY;
     const width = Math.min(image.width, (box.x + box.width) * scale) - Math.max(0, box.x * scale);
-    const height = Math.min(image.height, (box.y + box.height) * scale) - Math.max(0, box.y * scale);
+    const height = Math.min(image.height, (top + box.height) * scale) - Math.max(0, top * scale);
     return width > 0 && height > 0 ? width * height : 0;
   };
   const chosen = new Map<string, ComponentInstance & { shot: number; whole: boolean; area: number }>();
   shots.forEach((shot, index) => {
     for (const instance of shot.components) {
       const id = `${instance.key}@${instance.occurrence}`;
-      const area = visible(instance.box, shot.image);
+      const area = visible(instance.box, shot.image, shot.offsetY ?? 0);
       const whole = area > 0 && area >= instance.box.width * instance.box.height * scale * scale - 1;
       const current = chosen.get(id);
       if (!current || (!current.whole && (whole || area > current.area))) chosen.set(id, { ...instance, shot: index, whole, area });
@@ -144,10 +134,34 @@ function sameOrigin(route: string, base: URL): URL | undefined {
   } catch { return undefined; }
 }
 
+// Every attempt leaves a capture_runs row with its outcome, so an update without screens always has a reason.
+// The row is opened before anything else can fail and is finished before an error propagates.
 export async function captureUiHistory(root: string, store: WorkspaceStore, checkpoint: Checkpoint, options: UiCaptureOptions): Promise<UiCaptureSummary> {
-  const summary: UiCaptureSummary = { states: 0, captured: 0, unchanged: 0, pathBroken: 0, failed: 0, skipped: 0 };
+  const runId = store.beginCaptureRun(checkpoint.id, options.captureMode ?? 'live');
+  try {
+    const summary = await renderUiHistory(root, store, checkpoint, options);
+    store.finishCaptureRun(runId, 'completed', {
+      captured: summary.captured, unchanged: summary.unchanged, broken: summary.pathBroken,
+      failed: summary.failed, skipped: summary.skipped, retired: summary.retired,
+    });
+    return summary;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const outcome = error instanceof PreviewUnavailableError ? 'preview_unavailable' : SOURCE_MOVED.test(reason) ? 'source_moved' : 'error';
+    // Recording the outcome must never hide the error that caused it.
+    try { store.finishCaptureRun(runId, outcome, {}, reason); } catch { /* the original error is more useful */ }
+    throw error;
+  }
+}
+
+async function renderUiHistory(root: string, store: WorkspaceStore, checkpoint: Checkpoint, options: UiCaptureOptions): Promise<UiCaptureSummary> {
+  const summary: UiCaptureSummary = { states: 0, captured: 0, unchanged: 0, pathBroken: 0, failed: 0, skipped: 0, retired: 0 };
   const base = localPreview(options.previewUrl);
-  const profiles = normalizeProfiles(options.profiles);
+  // Today's rewindry.capture.json, also for backfill: old code replayed at today's breakpoints stays comparable.
+  const settings = resolveCaptureSettings(root, options.profiles);
+  const profiles = settings.profiles;
+  // Learned screens use the project-wide settings; declared screens add their own (linked in Phase 6).
+  const renderOptions = renderOptionsFor(settings.config);
   const route = options.route ?? '/';
   if (!route.startsWith('/')) throw new Error('Preview route must start with /');
   const maxStates = Math.max(1, Math.floor((options.maxFrames ?? MAX_FRAMES_PER_CHECKPOINT) / profiles.length));
@@ -159,18 +173,29 @@ export async function captureUiHistory(root: string, store: WorkspaceStore, chec
   // Screens whose path kept failing are left out until a browser visit relearns them; the landing page always stays.
   const retired = store.retiredStateIds();
   const states = store.listUiStates().filter((state) => !retired.has(state.id) || state.componentSet === LANDING_SET);
+  summary.retired = retired.size - (states.filter((state) => retired.has(state.id)).length);
   const landing = states.find((state) => state.route === route && state.componentSet === LANDING_SET)!;
   const { selected, skipped } = selectStates(states, changedFiles(store, checkpoint), landing.id, maxStates, store.lastRenderedTimes());
   summary.states = selected.length;
 
   const sourceDigest = options.sourceDigest ?? (() => store.currentDigest());
   const captureMode = options.captureMode ?? 'live';
-  const before = await identity(base, options.identityPath);
-  if (before.appId !== options.appId) throw new Error('Preview app identity mismatch');
+  const before = await identity(base, options.identityPath).catch(() => {
+    throw new PreviewUnavailableError(`Dev server not reachable at ${base.origin}`);
+  });
+  if (before.appId !== options.appId) throw new PreviewUnavailableError('Preview app identity mismatch');
   if (sourceDigest() !== checkpoint.digest) throw new Error('Source moved before capture');
 
   const renders: { state: UiState; profile: CaptureProfile; result: RenderResult }[] = [];
   const renderer = options.renderer ?? await createFrameRenderer();
+  // Frames are the viewport unless a screen asks for the full page. The area is part of the lane, so v3-era
+  // full-page frames and viewport frames are never compared as iterations of each other.
+  const area: CaptureArea = renderOptions.fullPage ? 'full_page' : 'viewport';
+  const laneOf = (profile: CaptureProfile) => profileFingerprint(profile, area);
+  const renderInfo = (profile: CaptureProfile): RenderInfo => ({
+    width: profile.width, height: profile.height, dpr: profile.deviceScaleFactor, isMobile: profile.isMobile, hasTouch: profile.hasTouch, area,
+    ...(renderer.browserVersion ? { browser: renderer.browserVersion } : {}), platform: `${process.platform}-${process.arch}`,
+  });
   try {
     for (const state of selected) {
       // A stored route that leaves the preview origin fails only its own frames, not the whole checkpoint.
@@ -179,7 +204,7 @@ export async function captureUiHistory(root: string, store: WorkspaceStore, chec
       for (const profile of profiles) {
         if (store.hasRenderedScreenFrame(checkpoint.id, state.id, profile.id)) continue;
         renders.push({ state, profile, result: url
-          ? await renderer.render(url.toString(), profile, start.steps)
+          ? await renderer.render(url.toString(), profile, start.steps, renderOptions)
           : { status: 'failed', reason: 'Screen route is not on the preview origin' } });
       }
     }
@@ -188,7 +213,9 @@ export async function captureUiHistory(root: string, store: WorkspaceStore, chec
   }
 
   // Nothing is published if the source or the dev server moved underneath the renders.
-  const after = await identity(base, options.identityPath);
+  const after = await identity(base, options.identityPath).catch(() => {
+    throw new PreviewUnavailableError(`Dev server stopped answering at ${base.origin} during capture`);
+  });
   if (after.serverId !== before.serverId || after.generation !== before.generation || sourceDigest() !== checkpoint.digest) {
     throw new Error('Source moved during capture');
   }
@@ -202,9 +229,11 @@ export async function captureUiHistory(root: string, store: WorkspaceStore, chec
   let usedBytes = store.visualStorageBytes() + (existsSync(previews) ? previewUsage(previews) : 0);
   const brokenStates = new Set<string>();
   for (const { state, profile, result } of renders) {
-    const frame = { checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, captureMode };
+    const lane = laneOf(profile);
+    const frame = { checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, profileFingerprint: lane, captureMode, render: renderInfo(profile) };
     if (result.status !== 'captured') {
-      store.recordScreenFrame({ ...frame, status: result.status, reason: result.reason });
+      store.recordScreenFrame({ ...frame, status: result.status, reason: result.reason,
+        reasonCode: result.reasonCode ?? (result.status === 'path_broken' ? 'click_path_failed' : 'other') });
       if (result.status === 'path_broken') brokenStates.add(state.id);
       summary[result.status === 'path_broken' ? 'pathBroken' : 'failed']++;
       continue;
@@ -212,19 +241,20 @@ export async function captureUiHistory(root: string, store: WorkspaceStore, chec
     try {
       if (result.png.length > MAX_IMAGE_BYTES) throw new Error('Screen image exceeds 4 MiB');
       const imageDigest = sha256(result.png);
-      const previous = store.previousFrameImage(checkpoint.id, state.id, profile.id);
+      const previous = store.previousFrameImage(checkpoint.id, state.id, profile.id, lane);
       const unchanged = previous?.imageDigest === imageDigest;
       const pending = new Map<string, Buffer>();
       if (!unchanged) pending.set(imageDigest, result.png);
 
       const scale = profile.deviceScaleFactor;
-      const shots = [{ png: result.png, components: result.components }, ...(result.shots ?? []).slice(0, MAX_SCROLL_SHOTS)]
-        .map((shot) => ({ image: decodePng(shot.png), components: relativeComponents(shot.components) }));
-      const previousCrops = store.previousComponentCrops(checkpoint.id, state.id, profile.id);
+      const shots = [{ png: result.png, components: result.components, offsetY: 0 }, ...(result.shots ?? []).slice(0, MAX_SCROLL_SHOTS)]
+        .map((shot) => ({ image: decodePng(shot.png), components: relativeComponents(shot.components), offsetY: shot.offsetY ?? 0 }));
+      const previousCrops = store.previousComponentCrops(checkpoint.id, state.id, profile.id, lane);
       const components: ComponentVersionInput[] = [];
       for (const instance of pickCropSources(shots, scale).slice(0, MAX_COMPONENTS_PER_FRAME)) {
-        const crop = cropImage(shots[instance.shot]!.image, {
-          x: instance.box.x * scale, y: instance.box.y * scale, width: instance.box.width * scale, height: instance.box.height * scale,
+        const source = shots[instance.shot]!;
+        const crop = cropImage(source.image, {
+          x: instance.box.x * scale, y: (instance.box.y - source.offsetY) * scale, width: instance.box.width * scale, height: instance.box.height * scale,
         });
         if (!crop) continue;
         const bytes = encodePng(crop);
@@ -242,22 +272,23 @@ export async function captureUiHistory(root: string, store: WorkspaceStore, chec
       for (const bytes of pending.values()) store.writeVisual(bytes);
       usedBytes += newBytes;
       store.recordScreenFrame({
-        ...frame, status: unchanged ? 'unchanged' : 'captured', imageDigest, components,
+        ...frame, status: unchanged ? 'unchanged' : 'captured', imageDigest, imageFormat: 'png', components,
         ...(unchanged ? { unchangedFrom: previous!.unchangedFrom ?? previous!.checkpointId } : {}),
       });
       // A state's component list describes the app as it is now; old replays must not rewrite it.
       if (captureMode === 'live') store.updateUiStateComponents(state.id, [...new Set(shots[0]!.components.map((item) => item.key))].sort());
       summary[unchanged ? 'unchanged' : 'captured']++;
     } catch (error) {
-      store.recordScreenFrame({ ...frame, status: 'failed', reason: error instanceof Error ? error.message : String(error) });
+      const reason = error instanceof Error ? error.message : String(error);
+      store.recordScreenFrame({ ...frame, status: 'failed', reason, reasonCode: /storage budget/.test(reason) ? 'storage_full' : 'other' });
       summary.failed++;
     }
   }
   // Checkpoints are not always rendered in order (backfill runs after live capture), so each rendered series is
   // relinked: an image identical to the one before it in checkpoint order counts as unchanged.
-  for (const key of new Set(renders.map((item) => `${item.state.id}\n${item.profile.id}`))) {
-    const [stateId, profileId] = key.split('\n') as [string, string];
-    store.relinkScreenHistory(stateId, profileId);
+  for (const key of new Set(renders.map((item) => `${item.state.id}\n${item.profile.id}\n${laneOf(item.profile)}`))) {
+    const [stateId, profileId, lane] = key.split('\n') as [string, string, string];
+    store.relinkScreenHistory(stateId, profileId, lane);
   }
   // A state is broken only if no profile could follow its path; a working profile keeps it active.
   // Status reflects the current app too, so only live captures mark paths broken or repaired.
@@ -270,7 +301,8 @@ export async function captureUiHistory(root: string, store: WorkspaceStore, chec
     for (const profile of profiles) {
       if (store.hasRenderedScreenFrame(checkpoint.id, state.id, profile.id)) continue;
       store.recordScreenFrame({
-        checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, status: 'skipped', captureMode,
+        checkpointId: checkpoint.id, stateId: state.id, profileId: profile.id, profileFingerprint: laneOf(profile), render: renderInfo(profile),
+        status: 'skipped', reasonCode: 'over_budget', captureMode,
         reason: `Over the ${options.maxFrames ?? MAX_FRAMES_PER_CHECKPOINT}-frame budget for one update`,
       });
       summary.skipped++;
@@ -295,6 +327,8 @@ const HIDE_WIDGET_SCRIPT = `(() => {
 
 async function settle(page: Page): Promise<void> {
   await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {});
+  // Web fonts swapping in after the screenshot would change pixels with no code change.
+  await page.evaluate('document.fonts ? document.fonts.ready.then(() => undefined) : undefined');
   await page.evaluate(SETTLE_SCRIPT);
 }
 
@@ -325,51 +359,73 @@ async function perform(page: Page, step: InteractionStep): Promise<boolean> {
   return false;
 }
 
-// App shells that fix the page height and scroll an inner container leave a full-page screenshot
-// at viewport size. Scroll the largest such container a viewport at a time so components further
-// down can still be cropped. Returns no shots when the document itself hides more than any container.
-const FIND_SCROLLER_SCRIPT = `(() => {
+// Extra shots exist only so components below the frame can still be cropped whole: the document is scrolled a
+// viewport at a time, or, for app shells that fix the page height, the largest inner scroller is. Picks what to scroll for extra crop shots. A full-page frame already shows the whole document, so only an
+// inner container that scrolls further is worth it. A viewport frame also scrolls the document itself when the
+// document hides more than any inner container.
+const FIND_SCROLLER_SCRIPT = (fullPage: boolean) => `(() => {
   const root = document.scrollingElement;
   const pageHidden = root ? root.scrollHeight - window.innerHeight : 0;
   let best = null;
   let bestArea = 0;
   for (const element of document.querySelectorAll('*')) {
-    if (element.scrollHeight <= element.clientHeight + 1) continue;
+    if (element === root || element.scrollHeight <= element.clientHeight + 1) continue;
     if (!/(auto|scroll|overlay)/.test(getComputedStyle(element).overflowY)) continue;
     const rect = element.getBoundingClientRect();
     if (rect.width * rect.height > bestArea) { best = element; bestArea = rect.width * rect.height; }
   }
-  // A page that scrolls more than any inner container is already covered by the full-page frame.
-  if (!best || best.scrollHeight - best.clientHeight <= pageHidden) return null;
+  const innerHidden = best ? best.scrollHeight - best.clientHeight : 0;
+  if (!${fullPage} && pageHidden > 1 && pageHidden >= innerHidden) {
+    return { kind: 'document', scrollHeight: root.scrollHeight, clientHeight: window.innerHeight };
+  }
+  if (!best || innerHidden <= pageHidden) return null;
   globalThis.__rewindryScroller = best;
-  return { scrollHeight: best.scrollHeight, clientHeight: best.clientHeight };
+  return { kind: 'element', scrollHeight: best.scrollHeight, clientHeight: best.clientHeight };
 })()`;
 
-async function scrollShots(page: Page): Promise<RenderShot[]> {
-  const scroller = await page.evaluate(FIND_SCROLLER_SCRIPT) as { scrollHeight: number; clientHeight: number } | null;
+type ShotSettings = { mask: string[] };
+const screenshot = (page: Page, settings: ShotSettings, fullPage = false) => page.screenshot({
+  type: 'png', fullPage, animations: 'disabled', caret: 'hide',
+  // Magenta makes a masked area obvious to whoever reviews the frame.
+  mask: settings.mask.map((selector) => page.locator(selector)), maskColor: '#FF00FF',
+});
+
+async function scrollShots(page: Page, settings: ShotSettings & { fullPage: boolean }): Promise<RenderShot[]> {
+  const scroller = await page.evaluate(FIND_SCROLLER_SCRIPT(settings.fullPage)) as { kind: 'document' | 'element'; scrollHeight: number; clientHeight: number } | null;
   if (!scroller) return [];
   const step = Math.max(1, Math.floor(scroller.clientHeight * 0.9));
   const end = scroller.scrollHeight - scroller.clientHeight;
   const shots: RenderShot[] = [];
+  const scrollTo = (top: number) => page.evaluate(scroller.kind === 'document'
+    ? `window.scrollTo(0, ${top})` : `globalThis.__rewindryScroller.scrollTop = ${top}`);
   for (let top = step; shots.length < MAX_SCROLL_SHOTS; top += step) {
-    await page.evaluate(`globalThis.__rewindryScroller.scrollTop = ${Math.min(top, end)}`);
+    await scrollTo(Math.min(top, end));
     await page.evaluate(SETTLE_SCRIPT);
+    // The browser may clamp the scroll; the real position decides where boxes land in the shot.
+    const offsetY = scroller.kind === 'document' ? await page.evaluate('window.scrollY') as number : 0;
     const map = await collectComponentMap(page).catch(() => ({ components: [] as ComponentInstance[] }));
-    shots.push({ png: await page.screenshot({ type: 'png', animations: 'disabled' }), components: map.components });
+    shots.push({ png: await screenshot(page, settings), components: map.components, offsetY });
     if (top >= end) break;
   }
-  await page.evaluate('globalThis.__rewindryScroller.scrollTop = 0');
+  await scrollTo(0);
   return shots;
 }
 
 export async function createFrameRenderer(): Promise<FrameRenderer> {
-  const { chromium } = await import('playwright');
+  const { chromium, devices } = await import('playwright');
   const browser: Browser = await chromium.launch({ headless: true });
   return {
-    async render(url, profile, path) {
+    browserVersion: `chromium ${browser.version()}`,
+    async render(url, profile, path, options = DEFAULT_RENDER_OPTIONS) {
+      let userAgent: string | undefined;
+      try {
+        userAgent = resolveUserAgent(profile.userAgent, devices);
+      } catch (error) {
+        return { status: 'failed', reason: error instanceof Error ? error.message : String(error) };
+      }
       const context = await browser.newContext({
         viewport: { width: profile.width, height: profile.height }, deviceScaleFactor: profile.deviceScaleFactor,
-        isMobile: profile.isMobile, hasTouch: profile.hasTouch, serviceWorkers: 'block',
+        isMobile: profile.isMobile, hasTouch: profile.hasTouch, serviceWorkers: 'block', ...(userAgent ? { userAgent } : {}),
       });
       try {
         await context.addInitScript('globalThis.__rewindryCapture = true;');
@@ -382,11 +438,20 @@ export async function createFrameRenderer(): Promise<FrameRenderer> {
           }
         });
         const page = await context.newPage();
+        // Off by default: a frozen clock keeps "5 minutes ago" text stable, but can break apps that poll.
+        if (options.freezeTime) await page.clock.setFixedTime(new Date(options.freezeTime));
         const errors: string[] = [];
         page.on('pageerror', (error) => errors.push(error.message));
         const response = await page.goto(url, { waitUntil: 'networkidle', timeout: 10_000 });
         if (!response?.ok()) return { status: 'failed', reason: `Preview page HTTP ${response?.status() ?? 'unknown'}` };
         await settle(page);
+        // A half-ready frame would show as a change that no code made, so a missing marker fails the frame.
+        if (options.readiness.selector) {
+          const ready = await page.waitForSelector(options.readiness.selector, { state: 'attached', timeout: options.readiness.timeoutMs })
+            .then(() => true, () => false);
+          if (!ready) return { status: 'failed', reasonCode: 'timeout', reason: `Readiness marker ${options.readiness.selector.slice(0, 200)} did not appear` };
+          await settle(page);
+        }
         await page.evaluate(HIDE_WIDGET_SCRIPT);
         for (const [index, step] of path.entries()) {
           if (!await perform(page, step)) return { status: 'path_broken', reason: `Step ${index + 1} of ${path.length}: no recorded locator matched` };
@@ -397,10 +462,10 @@ export async function createFrameRenderer(): Promise<FrameRenderer> {
         await page.evaluate(HIDE_WIDGET_SCRIPT);
         await page.evaluate('window.scrollTo(0, 0)');
         await settle(page);
-        // Document coordinates at scroll 0 line up with the full-page image.
+        // Document coordinates at scroll 0 line up with the frame, viewport-sized or full-page.
         const map = await collectComponentMap(page).catch(() => ({ components: [] as ComponentInstance[] }));
-        const png = await page.screenshot({ type: 'png', fullPage: true, animations: 'disabled' });
-        return { status: 'captured', png, components: map.components, shots: await scrollShots(page) };
+        const png = await screenshot(page, options, options.fullPage);
+        return { status: 'captured', png, components: map.components, shots: await scrollShots(page, options) };
       } catch (error) {
         return { status: 'failed', reason: error instanceof Error ? error.message.slice(0, 400) : String(error).slice(0, 400) };
       } finally {

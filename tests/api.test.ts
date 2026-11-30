@@ -287,12 +287,12 @@ test('screen history API is authenticated, GET-only and serves only referenced v
   const cropB = store.writeVisual(Buffer.from('crop-b'));
   const stray = store.writeVisual(Buffer.from('not referenced'));
   const box = { x: 10, y: 20, width: 100, height: 50 };
-  store.recordScreenFrame({ checkpointId: first.id, stateId: dialog.id, profileId: 'mobile', status: 'captured', captureMode: 'live', imageDigest: frameA,
+  store.recordScreenFrame({ checkpointId: first.id, stateId: dialog.id, profileId: 'mobile', profileFingerprint: 'v3:mobile', status: 'captured', captureMode: 'live', imageDigest: frameA,
     components: [{ componentKey: 'src/Dialog.tsx#Dialog', occurrence: 0, cropDigest: cropA, box }] });
   // A second copy of the dialog changes in the same iteration: counts are per iteration, not per copy.
-  store.recordScreenFrame({ checkpointId: second.id, stateId: dialog.id, profileId: 'mobile', status: 'captured', captureMode: 'live', imageDigest: frameB,
+  store.recordScreenFrame({ checkpointId: second.id, stateId: dialog.id, profileId: 'mobile', profileFingerprint: 'v3:mobile', status: 'captured', captureMode: 'live', imageDigest: frameB,
     components: [{ componentKey: 'src/Dialog.tsx#Dialog', occurrence: 0, cropDigest: cropB, box }, { componentKey: 'src/Dialog.tsx#Dialog', occurrence: 1, cropDigest: cropA, box }] });
-  store.recordScreenFrame({ checkpointId: second.id, stateId: dialog.id, profileId: 'desktop', status: 'path_broken', captureMode: 'live', reason: 'Step 2 of 2: no recorded locator matched' });
+  store.recordScreenFrame({ checkpointId: second.id, stateId: dialog.id, profileId: 'desktop', profileFingerprint: 'v3:desktop', status: 'path_broken', captureMode: 'live', reason: 'Step 2 of 2: no recorded locator matched' });
   const viewer = new ViewerServer(root, store);
   try {
     const unlockUrl = await viewer.start();
@@ -313,8 +313,12 @@ test('screen history API is authenticated, GET-only and serves only referenced v
     const summary = await (await get('/api/history')).json() as {
       profiles: string[]; states: { id: string; label: string; steps: number; frames: number; changed: number; status: string }[];
       components: { key: string; file: string; component: string; changed: number; states: number }[];
+      coverage: { lastFrameAt?: string; days: { date: string; updates: number }[] };
     };
     assert.deepEqual(summary.profiles, ['desktop', 'mobile']);
+    assert.equal(summary.coverage.days.length, 14);
+    assert.ok(summary.coverage.lastFrameAt && !Number.isNaN(Date.parse(summary.coverage.lastFrameAt)));
+    assert.equal(summary.coverage.days.reduce((total, day) => total + day.updates, 0), 0, 'frames written directly have no capture runs');
     assert.deepEqual(summary.states, [{ id: dialog.id, route: '/?welcome=1', label: '/?welcome=1 · after “Item 2”', origin: 'learned', status: 'active', steps: 2, frames: 3, changed: 2 }]);
     assert.deepEqual(summary.components, [{ key: 'src/Dialog.tsx#Dialog', file: 'src/Dialog.tsx', component: 'Dialog', versions: 3, changed: 2, states: 1 }]);
 

@@ -19,6 +19,7 @@ import { DatabaseSync } from "node:sqlite";
 import { basename, dirname, isAbsolute, join, matchesGlob, relative, sep } from "node:path";
 import { migrateCheckpointFiles } from "./migration-002-checkpoint-files.ts";
 import { migrateUiHistory } from "./migration-003-ui-history.ts";
+import { migrateCaptureLanes } from "./migration-004-capture-lanes.ts";
 
 export type CheckpointKind = "baseline" | "agent_turn" | "unattributed_group";
 export type CheckpointFile = { path: string; digest: string; size: number };
@@ -51,17 +52,59 @@ export type UiState = {
 export type UiStateInput = {
   origin: UiStateOrigin; route: string; path: unknown[]; componentSet: string; components?: string[]; modules?: string[];
 };
-export type FrameStatus = "captured" | "unchanged" | "path_broken" | "skipped" | "failed";
+export type FrameStatus = "captured" | "unchanged" | "path_broken" | "skipped" | "failed" | "not_applicable";
+export type ImageFormat = "png" | "webp";
+export const REASON_CODES = [
+  "selector_missing", "click_path_failed", "route_error", "timeout", "page_error", "compiler_error",
+  "over_budget", "storage_full", "declared_not_applicable", "other",
+] as const;
+export type ReasonCode = (typeof REASON_CODES)[number];
+// What produced a frame. Stored as JSON beside the frame so a viewer can show it and a later lane change
+// can be explained; the profile fingerprint, not this object, decides which frames are comparable.
+export type RenderInfo = {
+  width?: number; height?: number; dpr?: number; isMobile?: boolean; hasTouch?: boolean;
+  area?: "viewport" | "full_page" | "element"; browser?: string; platform?: string;
+};
 export type VisualBox = { x: number; y: number; width: number; height: number };
 export type ComponentVersionInput = {
   componentKey: string; occurrence: number; cropDigest: string; unchangedFrom?: string; box: VisualBox;
+  pixelDigest?: string; imageFormat?: ImageFormat;
 };
 export type ScreenFrameInput = {
   checkpointId: string; stateId: string; profileId: string; status: FrameStatus; captureMode: "live" | "replayed";
+  // The lane this frame belongs to; see legacyProfileFingerprint. History and dedup never cross lanes.
+  profileFingerprint: string;
   imageDigest?: string; unchangedFrom?: string; reason?: string; components?: ComponentVersionInput[];
+  // `imageFormat` defaults to "png" when an image is given: every image written before WebP support is a PNG.
+  pixelDigest?: string; imageFormat?: ImageFormat; reasonCode?: ReasonCode; render?: RenderInfo;
 };
 export type ScreenFrame = Omit<ScreenFrameInput, "components"> & { capturedAt: string };
-export type ComponentVersion = ComponentVersionInput & { checkpointId: string; stateId: string; profileId: string; captureMode: "live" | "replayed" };
+export type ComponentVersion = ComponentVersionInput & {
+  checkpointId: string; stateId: string; profileId: string; profileFingerprint: string; captureMode: "live" | "replayed";
+};
+export type CaptureRunMode = "live" | "replayed" | "milestone";
+export type CaptureRunOutcome = "running" | "completed" | "preview_unavailable" | "source_moved" | "error";
+export const CAPTURE_RUN_COUNTS = ["captured", "unchanged", "broken", "notApplicable", "skipped", "failed", "retired"] as const;
+export type CaptureRunCounts = Partial<Record<(typeof CAPTURE_RUN_COUNTS)[number], number>>;
+export type CaptureRun = {
+  id: string; checkpointId: string; captureMode: CaptureRunMode; startedAt: string; finishedAt?: string;
+  outcome: CaptureRunOutcome; reason?: string; counts: CaptureRunCounts;
+};
+export const MILESTONE_VERDICTS = ["explored", "rejected", "approved", "shipped"] as const;
+export type MilestoneVerdict = (typeof MILESTONE_VERDICTS)[number];
+export type Milestone = { id: string; checkpointId: string; name: string; note?: string; verdict: MilestoneVerdict; createdAt: string };
+export type MilestoneFrameInput = {
+  milestoneId: string; stateId: string; kind: "profile" | "sweep"; label: string;
+  status: "captured" | "path_broken" | "failed" | "not_applicable"; captureMode: "live" | "replayed";
+  imageDigest?: string; render: RenderInfo; reason?: string;
+};
+export type MilestoneFrame = MilestoneFrameInput;
+
+// Frames written before schema v4, and frames from profiles whose settings have not changed since, share the
+// lane `v3:<profile id>`. New profile settings get a hashed fingerprint (Phase 3 of plan 004).
+export function legacyProfileFingerprint(profileId: string): string {
+  return `v3:${profileId}`;
+}
 
 type Manifest = Checkpoint & { schemaVersion: 1; includePolicyVersion: 1 };
 type CapturedFile = CheckpointFile & { bytes: Buffer };
@@ -71,6 +114,8 @@ const DEFAULT_INCLUDE = [
   "assets/**", "lib/**", "client/**", "index.html", "package.json", "*lock*",
   "vite.config.*", "postcss.config.*", "tailwind.config.*", "tsconfig*.json",
   "jsconfig*.json", "*.config.css", "*.css",
+  // Records which capture settings each checkpoint was made with (backfill still uses today's file).
+  "rewindry.capture.json",
 ];
 // `preview.viteConfig` names a project's Vite config when it is not `vite.config.*`, such as
 // `vite.demo-site.config.ts`. It must be a plain project-relative script path.
@@ -101,7 +146,11 @@ const MAX_SOURCE_BYTES = 512 * 1024 * 1024;
 const HEX_SHA256 = /^[a-f0-9]{64}$/;
 const CHECKPOINT_ID = /^[a-f0-9-]{36}$/;
 const PROFILE_ID = /^[a-z0-9][a-z0-9-]{0,47}$/;
-const FRAME_STATUSES = ["captured", "unchanged", "path_broken", "skipped", "failed"];
+const FRAME_STATUSES = ["captured", "unchanged", "path_broken", "skipped", "failed", "not_applicable"];
+const PROFILE_FINGERPRINT = /^(?:v3:[a-z0-9][a-z0-9-]{0,47}|[a-f0-9]{16})$/;
+const IMAGE_FORMATS = ["png", "webp"];
+const MAX_RENDER_JSON = 2048;
+const SWEEP_WIDTH = /^[1-9][0-9]{1,4}$/;
 const MAX_STATE_PATH_BYTES = 64 * 1024;
 const MAX_STATE_MODULES = 2_000;
 const UNCAPTURED_INPUT_CLASSES = [
@@ -208,7 +257,7 @@ export class WorkspaceStore {
     // The Vite plugin and the daemon can both write; wait briefly for the other's lock instead of failing.
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     const version = db.prepare("PRAGMA user_version").get() as { user_version: number };
-    if (version.user_version > 3) {
+    if (version.user_version > 4) {
       db.close();
       throw new Error(`Unsupported store schema version ${version.user_version}`);
     }
@@ -232,6 +281,7 @@ export class WorkspaceStore {
       if (version.user_version < 2) migrateCheckpointFiles(db, (id) =>
         this.readManifestAt(join(this.storage, "manifests", `${id}.json`), id).files);
       if (version.user_version < 3) migrateUiHistory(db);
+      if (version.user_version < 4) migrateCaptureLanes(db);
     } catch (error) {
       this.db = undefined;
       db.close();
@@ -507,7 +557,8 @@ export class WorkspaceStore {
   // Dedup at write time compares with the nearest earlier image, so a checkpoint written after a later one (backfill)
   // leaves identical later images marked as changes. This walks one screen at one breakpoint in checkpoint order and
   // marks every image identical to the one before it as unchanged from the first of that run; it never alters images.
-  relinkScreenHistory(stateId: string, profileId: string): number {
+  // Only one lane (profile fingerprint) is walked: frames from other profile settings are not iterations of it.
+  relinkScreenHistory(stateId: string, profileId: string, profileFingerprint: string): number {
     const db = this.database();
     let updated = 0;
     const relink = <T extends { checkpointId: string; digest: string; unchangedFrom: string | null }>(rows: T[], write: (row: T, from: string | null) => void, series: (row: T) => string) => {
@@ -528,16 +579,19 @@ export class WorkspaceStore {
       const frames = db.prepare(`
         SELECT screen_frames.checkpoint_id AS checkpointId, image_digest AS digest, unchanged_from AS unchangedFrom FROM screen_frames
         JOIN checkpoints ON checkpoints.id = screen_frames.checkpoint_id
-        WHERE state_id = ? AND profile_id = ? AND image_digest IS NOT NULL ORDER BY checkpoints.rowid`)
-        .all(stateId, profileId) as { checkpointId: string; digest: string; unchangedFrom: string | null }[];
+        WHERE state_id = ? AND profile_id = ? AND profile_fingerprint = ? AND image_digest IS NOT NULL ORDER BY checkpoints.rowid`)
+        .all(stateId, profileId, profileFingerprint) as { checkpointId: string; digest: string; unchangedFrom: string | null }[];
       const frameUpdate = db.prepare("UPDATE screen_frames SET status = ?, unchanged_from = ? WHERE checkpoint_id = ? AND state_id = ? AND profile_id = ?");
       relink(frames, (row, from) => frameUpdate.run(from ? "unchanged" : "captured", from, row.checkpointId, stateId, profileId), () => "frame");
       const versions = db.prepare(`
         SELECT component_versions.checkpoint_id AS checkpointId, component_key AS componentKey, occurrence, crop_digest AS digest,
-          unchanged_from AS unchangedFrom FROM component_versions
+          component_versions.unchanged_from AS unchangedFrom FROM component_versions
         JOIN checkpoints ON checkpoints.id = component_versions.checkpoint_id
-        WHERE state_id = ? AND profile_id = ? ORDER BY checkpoints.rowid`)
-        .all(stateId, profileId) as { checkpointId: string; componentKey: string; occurrence: number; digest: string; unchangedFrom: string | null }[];
+        JOIN screen_frames ON screen_frames.checkpoint_id = component_versions.checkpoint_id
+          AND screen_frames.state_id = component_versions.state_id AND screen_frames.profile_id = component_versions.profile_id
+        WHERE component_versions.state_id = ? AND component_versions.profile_id = ? AND screen_frames.profile_fingerprint = ?
+        ORDER BY checkpoints.rowid`)
+        .all(stateId, profileId, profileFingerprint) as { checkpointId: string; componentKey: string; occurrence: number; digest: string; unchangedFrom: string | null }[];
       const versionUpdate = db.prepare(`UPDATE component_versions SET unchanged_from = ?
         WHERE checkpoint_id = ? AND state_id = ? AND profile_id = ? AND component_key = ? AND occurrence = ?`);
       relink(versions, (row, from) => versionUpdate.run(from, row.checkpointId, stateId, profileId, row.componentKey, row.occurrence),
@@ -550,26 +604,36 @@ export class WorkspaceStore {
     return updated;
   }
 
-  // The latest frame with an image from a checkpoint before the given one, for deduplication.
-  previousFrameImage(checkpointId: string, stateId: string, profileId: string): { checkpointId: string; imageDigest: string; unchangedFrom?: string } | undefined {
+  // The latest frame with an image in the same lane from a checkpoint before the given one, for deduplication.
+  previousFrameImage(checkpointId: string, stateId: string, profileId: string, profileFingerprint: string):
+    { checkpointId: string; imageDigest: string; pixelDigest?: string; unchangedFrom?: string } | undefined {
     const row = this.database().prepare(`
-      SELECT screen_frames.checkpoint_id, image_digest, unchanged_from FROM screen_frames
+      SELECT screen_frames.checkpoint_id, image_digest, pixel_digest, unchanged_from FROM screen_frames
       JOIN checkpoints ON checkpoints.id = screen_frames.checkpoint_id
-      WHERE state_id = ? AND profile_id = ? AND image_digest IS NOT NULL
+      WHERE state_id = ? AND profile_id = ? AND profile_fingerprint = ? AND image_digest IS NOT NULL
         AND checkpoints.rowid < (SELECT rowid FROM checkpoints WHERE id = ?)
       ORDER BY checkpoints.rowid DESC LIMIT 1
-    `).get(stateId, profileId, checkpointId) as { checkpoint_id: string; image_digest: string; unchanged_from: string | null } | undefined;
-    return row ? { checkpointId: row.checkpoint_id, imageDigest: row.image_digest, ...(row.unchanged_from ? { unchangedFrom: row.unchanged_from } : {}) } : undefined;
+    `).get(stateId, profileId, profileFingerprint, checkpointId) as
+      { checkpoint_id: string; image_digest: string; pixel_digest: string | null; unchanged_from: string | null } | undefined;
+    return row ? {
+      checkpointId: row.checkpoint_id, imageDigest: row.image_digest,
+      ...(row.pixel_digest ? { pixelDigest: row.pixel_digest } : {}),
+      ...(row.unchanged_from ? { unchangedFrom: row.unchanged_from } : {}),
+    } : undefined;
   }
 
-  // The latest version of each component instance in a state/profile before the given checkpoint.
-  previousComponentCrops(checkpointId: string, stateId: string, profileId: string): Map<string, { checkpointId: string; cropDigest: string; unchangedFrom?: string }> {
+  // The latest version of each component instance in a state/profile lane before the given checkpoint.
+  previousComponentCrops(checkpointId: string, stateId: string, profileId: string, profileFingerprint: string):
+    Map<string, { checkpointId: string; cropDigest: string; unchangedFrom?: string }> {
     const rows = this.database().prepare(`
-      SELECT component_versions.checkpoint_id, component_key, occurrence, crop_digest, unchanged_from FROM component_versions
+      SELECT component_versions.checkpoint_id, component_key, occurrence, crop_digest, component_versions.unchanged_from FROM component_versions
       JOIN checkpoints ON checkpoints.id = component_versions.checkpoint_id
-      WHERE state_id = ? AND profile_id = ? AND checkpoints.rowid < (SELECT rowid FROM checkpoints WHERE id = ?)
+      JOIN screen_frames ON screen_frames.checkpoint_id = component_versions.checkpoint_id
+        AND screen_frames.state_id = component_versions.state_id AND screen_frames.profile_id = component_versions.profile_id
+      WHERE component_versions.state_id = ? AND component_versions.profile_id = ? AND screen_frames.profile_fingerprint = ?
+        AND checkpoints.rowid < (SELECT rowid FROM checkpoints WHERE id = ?)
       ORDER BY checkpoints.rowid
-    `).all(stateId, profileId, checkpointId) as { checkpoint_id: string; component_key: string; occurrence: number; crop_digest: string; unchanged_from: string | null }[];
+    `).all(stateId, profileId, profileFingerprint, checkpointId) as { checkpoint_id: string; component_key: string; occurrence: number; crop_digest: string; unchanged_from: string | null }[];
     const latest = new Map<string, { checkpointId: string; cropDigest: string; unchangedFrom?: string }>();
     for (const row of rows) {
       latest.set(`${row.component_key}@${row.occurrence}`, {
@@ -608,7 +672,8 @@ export class WorkspaceStore {
     if (!HEX_SHA256.test(digest)) return false;
     const db = this.database();
     return !!db.prepare("SELECT 1 FROM screen_frames WHERE image_digest = ? LIMIT 1").get(digest) ||
-      !!db.prepare("SELECT 1 FROM component_versions WHERE crop_digest = ? LIMIT 1").get(digest);
+      !!db.prepare("SELECT 1 FROM component_versions WHERE crop_digest = ? LIMIT 1").get(digest) ||
+      !!db.prepare("SELECT 1 FROM milestone_frames WHERE image_digest = ? LIMIT 1").get(digest);
   }
 
   visualStorageBytes(): number {
@@ -626,10 +691,16 @@ export class WorkspaceStore {
     const db = this.database();
     if (!CHECKPOINT_ID.test(input.checkpointId) || !PROFILE_ID.test(input.profileId) ||
         !FRAME_STATUSES.includes(input.status) || !["live", "replayed"].includes(input.captureMode) ||
+        typeof input.profileFingerprint !== "string" || !PROFILE_FINGERPRINT.test(input.profileFingerprint) ||
         (input.imageDigest !== undefined && !HEX_SHA256.test(input.imageDigest)) ||
+        (input.pixelDigest !== undefined && !HEX_SHA256.test(input.pixelDigest)) ||
+        (input.imageFormat !== undefined && !IMAGE_FORMATS.includes(input.imageFormat)) ||
+        (input.reasonCode !== undefined && !REASON_CODES.includes(input.reasonCode)) ||
         (input.unchangedFrom !== undefined && !CHECKPOINT_ID.test(input.unchangedFrom))) {
       throw new Error("Invalid screen frame");
     }
+    const renderJson = this.renderJson(input.render ?? {});
+    const imageFormat = input.imageDigest === undefined ? input.imageFormat : input.imageFormat ?? "png";
     const components = input.components ?? [];
     if (components.length && !["captured", "unchanged"].includes(input.status)) throw new Error("Components need a captured frame");
     for (const component of components) {
@@ -637,6 +708,8 @@ export class WorkspaceStore {
       if (typeof component.componentKey !== "string" || !component.componentKey || component.componentKey.length > 512 ||
           !Number.isSafeInteger(component.occurrence) || component.occurrence < 0 || !HEX_SHA256.test(component.cropDigest) ||
           (component.unchangedFrom !== undefined && !CHECKPOINT_ID.test(component.unchangedFrom)) ||
+          (component.pixelDigest !== undefined && !HEX_SHA256.test(component.pixelDigest)) ||
+          (component.imageFormat !== undefined && !IMAGE_FORMATS.includes(component.imageFormat)) ||
           ![box?.x, box?.y, box?.width, box?.height].every((value) => Number.isFinite(value)) || box.width <= 0 || box.height <= 0) {
         throw new Error("Invalid component version");
       }
@@ -646,17 +719,19 @@ export class WorkspaceStore {
       // A retry replaces an earlier frame without an image; a rendered frame is never replaced.
       db.prepare(`DELETE FROM screen_frames WHERE checkpoint_id = ? AND state_id = ? AND profile_id = ?
         AND status NOT IN ('captured', 'unchanged')`).run(input.checkpointId, input.stateId, input.profileId);
-      db.prepare(`INSERT INTO screen_frames (checkpoint_id, state_id, profile_id, status, image_digest, unchanged_from, capture_mode, reason, captured_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.checkpointId, input.stateId, input.profileId, input.status,
-        input.imageDigest ?? null, input.unchangedFrom ?? null, input.captureMode, input.reason?.slice(0, 512) ?? null,
-        new Date().toISOString());
+      db.prepare(`INSERT INTO screen_frames (checkpoint_id, state_id, profile_id, status, image_digest, pixel_digest, image_format,
+          unchanged_from, capture_mode, reason, reason_code, profile_fingerprint, render_json, captured_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.checkpointId, input.stateId, input.profileId, input.status,
+        input.imageDigest ?? null, input.pixelDigest ?? null, imageFormat ?? null, input.unchangedFrom ?? null, input.captureMode,
+        input.reason?.slice(0, 512) ?? null, input.reasonCode ?? null, input.profileFingerprint, renderJson, new Date().toISOString());
       const insert = db.prepare(`INSERT INTO component_versions
-        (checkpoint_id, state_id, profile_id, component_key, occurrence, crop_digest, unchanged_from, box_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+        (checkpoint_id, state_id, profile_id, component_key, occurrence, crop_digest, unchanged_from, box_json, pixel_digest, image_format)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const component of components) {
         const { x, y, width, height } = component.box;
         insert.run(input.checkpointId, input.stateId, input.profileId, component.componentKey, component.occurrence,
-          component.cropDigest, component.unchangedFrom ?? null, JSON.stringify({ x, y, width, height }));
+          component.cropDigest, component.unchangedFrom ?? null, JSON.stringify({ x, y, width, height }),
+          component.pixelDigest ?? null, component.imageFormat ?? "png");
       }
       db.exec("COMMIT");
     } catch (error) {
@@ -673,15 +748,18 @@ export class WorkspaceStore {
     return rows.map((row) => ({
       checkpointId: row.checkpoint_id!, stateId: row.state_id!, profileId: row.profile_id!, status: row.status as FrameStatus,
       captureMode: row.capture_mode as ScreenFrame["captureMode"], capturedAt: row.captured_at!,
-      ...(row.image_digest ? { imageDigest: row.image_digest } : {}),
+      profileFingerprint: row.profile_fingerprint!, render: JSON.parse(row.render_json!) as RenderInfo,
+      ...(row.image_digest ? { imageDigest: row.image_digest, imageFormat: row.image_format as ImageFormat } : {}),
+      ...(row.pixel_digest ? { pixelDigest: row.pixel_digest } : {}),
       ...(row.unchanged_from ? { unchangedFrom: row.unchanged_from } : {}),
       ...(row.reason ? { reason: row.reason } : {}),
+      ...(row.reason_code ? { reasonCode: row.reason_code as ReasonCode } : {}),
     }));
   }
 
   listComponentVersions(componentKey: string, profileId?: string): ComponentVersion[] {
     const rows = this.database().prepare(`
-      SELECT component_versions.*, screen_frames.capture_mode FROM component_versions
+      SELECT component_versions.*, screen_frames.capture_mode, screen_frames.profile_fingerprint FROM component_versions
       JOIN checkpoints ON checkpoints.id = component_versions.checkpoint_id
       JOIN screen_frames USING (checkpoint_id, state_id, profile_id)
       WHERE component_key = ? AND (? IS NULL OR component_versions.profile_id = ?)
@@ -691,8 +769,142 @@ export class WorkspaceStore {
       checkpointId: row.checkpoint_id as string, stateId: row.state_id as string, profileId: row.profile_id as string,
       componentKey: row.component_key as string, occurrence: row.occurrence as number, cropDigest: row.crop_digest as string,
       box: JSON.parse(row.box_json as string) as VisualBox, captureMode: row.capture_mode as ComponentVersion["captureMode"],
+      profileFingerprint: row.profile_fingerprint as string, imageFormat: row.image_format as ImageFormat,
+      ...(row.pixel_digest ? { pixelDigest: row.pixel_digest as string } : {}),
       ...(row.unchanged_from ? { unchangedFrom: row.unchanged_from as string } : {}),
     }));
+  }
+
+  // A capture run is one attempt to capture screens for one checkpoint, recorded even when it captures nothing,
+  // so a gap in history is visible and explained instead of silent.
+  beginCaptureRun(checkpointId: string, captureMode: CaptureRunMode): string {
+    if (!CHECKPOINT_ID.test(checkpointId) || !["live", "replayed", "milestone"].includes(captureMode)) throw new Error("Invalid capture run");
+    const id = randomUUID();
+    this.database().prepare(`INSERT INTO capture_runs (id, checkpoint_id, capture_mode, started_at, outcome)
+      VALUES (?, ?, ?, ?, 'running')`).run(id, checkpointId, captureMode, new Date().toISOString());
+    return id;
+  }
+
+  finishCaptureRun(id: string, outcome: Exclude<CaptureRunOutcome, "running">, counts: CaptureRunCounts = {}, reason?: string): void {
+    if (!CHECKPOINT_ID.test(id) || !["completed", "preview_unavailable", "source_moved", "error"].includes(outcome) ||
+        typeof counts !== "object" || counts === null ||
+        !Object.entries(counts).every(([key, value]) => (CAPTURE_RUN_COUNTS as readonly string[]).includes(key) &&
+          Number.isSafeInteger(value) && (value as number) >= 0)) {
+      throw new Error("Invalid capture run result");
+    }
+    // A run finishes once; finishing it again would rewrite what the user was told about that update.
+    const result = this.database().prepare(`UPDATE capture_runs SET outcome = ?, finished_at = ?, counts_json = ?, reason = ?
+      WHERE id = ? AND outcome = 'running'`).run(outcome, new Date().toISOString(), JSON.stringify(counts), reason?.slice(0, 512) ?? null, id);
+    if (result.changes !== 1) throw new Error("Capture run is not running");
+  }
+
+  // Runs still 'running' after `olderThanMs` belong to a process that stopped mid-run; they become errors.
+  interruptCaptureRuns(olderThanMs: number, now = Date.now()): number {
+    if (!Number.isSafeInteger(olderThanMs) || olderThanMs < 0) throw new Error("Invalid capture run age");
+    const cutoff = new Date(now - olderThanMs).toISOString();
+    return Number(this.database().prepare(`UPDATE capture_runs SET outcome = 'error', finished_at = ?, reason = 'Interrupted (daemon stopped)'
+      WHERE outcome = 'running' AND started_at < ?`).run(new Date(now).toISOString(), cutoff).changes);
+  }
+
+  // When the newest screen frame with an image was written, for coverage reports.
+  lastRenderedAt(): string | undefined {
+    const row = this.database().prepare("SELECT max(captured_at) AS at FROM screen_frames WHERE status IN ('captured', 'unchanged')")
+      .get() as { at: string | null };
+    return row.at ?? undefined;
+  }
+
+  // Newest first. `since` is an ISO timestamp; runs started at or after it are returned.
+  listCaptureRuns(options: { since?: string; limit?: number } = {}): CaptureRun[] {
+    const limit = options.limit ?? 200;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000 ||
+        (options.since !== undefined && Number.isNaN(Date.parse(options.since)))) throw new Error("Invalid capture run filter");
+    const rows = this.database().prepare(`SELECT * FROM capture_runs WHERE (? IS NULL OR started_at >= ?)
+      ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(options.since ?? null, options.since ?? null, limit) as Record<string, string | null>[];
+    return rows.map((row) => ({
+      id: row.id!, checkpointId: row.checkpoint_id!, captureMode: row.capture_mode as CaptureRunMode, startedAt: row.started_at!,
+      outcome: row.outcome as CaptureRunOutcome, counts: JSON.parse(row.counts_json!) as CaptureRunCounts,
+      ...(row.finished_at ? { finishedAt: row.finished_at } : {}),
+      ...(row.reason ? { reason: row.reason } : {}),
+    }));
+  }
+
+  addMilestone(input: { checkpointId: string; name: string; note?: string; verdict: MilestoneVerdict }): Milestone {
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    const note = typeof input.note === "string" && input.note.trim() ? input.note.trim() : undefined;
+    if (!CHECKPOINT_ID.test(input.checkpointId) || name.length < 1 || name.length > 120 ||
+        (input.note !== undefined && typeof input.note !== "string") || (note?.length ?? 0) > 2000 ||
+        !MILESTONE_VERDICTS.includes(input.verdict)) throw new Error("Invalid milestone");
+    const milestone: Milestone = {
+      id: randomUUID(), checkpointId: input.checkpointId, name, verdict: input.verdict, createdAt: new Date().toISOString(),
+      ...(note ? { note } : {}),
+    };
+    this.database().prepare("INSERT INTO milestones (id, checkpoint_id, name, note, verdict, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(milestone.id, milestone.checkpointId, milestone.name, note ?? null, milestone.verdict, milestone.createdAt);
+    return milestone;
+  }
+
+  listMilestones(): Milestone[] {
+    const rows = this.database().prepare("SELECT * FROM milestones ORDER BY created_at, rowid").all() as Record<string, string | null>[];
+    return rows.map((row) => ({
+      id: row.id!, checkpointId: row.checkpoint_id!, name: row.name!, verdict: row.verdict as MilestoneVerdict, createdAt: row.created_at!,
+      ...(row.note ? { note: row.note } : {}),
+    }));
+  }
+
+  recordMilestoneFrame(input: MilestoneFrameInput): void {
+    if (!CHECKPOINT_ID.test(input.milestoneId) || !["profile", "sweep"].includes(input.kind) ||
+        !(input.kind === "profile" ? PROFILE_ID : SWEEP_WIDTH).test(input.label) ||
+        !["captured", "path_broken", "failed", "not_applicable"].includes(input.status) ||
+        !["live", "replayed"].includes(input.captureMode) ||
+        (input.imageDigest !== undefined && !HEX_SHA256.test(input.imageDigest))) {
+      throw new Error("Invalid milestone frame");
+    }
+    const renderJson = this.renderJson(input.render);
+    const db = this.database();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      // As with screen frames, a retry replaces a frame without an image; a captured milestone frame is final.
+      db.prepare(`DELETE FROM milestone_frames WHERE milestone_id = ? AND state_id = ? AND kind = ? AND label = ? AND status != 'captured'`)
+        .run(input.milestoneId, input.stateId, input.kind, input.label);
+      db.prepare(`INSERT INTO milestone_frames (milestone_id, state_id, kind, label, status, image_digest, capture_mode, render_json, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.milestoneId, input.stateId, input.kind, input.label, input.status,
+        input.imageDigest ?? null, input.captureMode, renderJson, input.reason?.slice(0, 512) ?? null);
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  listMilestoneFrames(milestoneId: string): MilestoneFrame[] {
+    const rows = this.database().prepare(`SELECT * FROM milestone_frames WHERE milestone_id = ?
+      ORDER BY state_id, kind, CASE kind WHEN 'sweep' THEN CAST(label AS INTEGER) END, label`).all(milestoneId) as Record<string, string | null>[];
+    return rows.map((row) => ({
+      milestoneId: row.milestone_id!, stateId: row.state_id!, kind: row.kind as MilestoneFrame["kind"], label: row.label!,
+      status: row.status as MilestoneFrame["status"], captureMode: row.capture_mode as MilestoneFrame["captureMode"],
+      render: JSON.parse(row.render_json!) as RenderInfo,
+      ...(row.image_digest ? { imageDigest: row.image_digest } : {}),
+      ...(row.reason ? { reason: row.reason } : {}),
+    }));
+  }
+
+  // Render metadata is shown to the user, so it is kept to a small plain object of known fields.
+  private renderJson(render: RenderInfo): string {
+    if (typeof render !== "object" || render === null || Array.isArray(render)) throw new Error("Invalid render info");
+    const numbers = ["width", "height", "dpr"] as const;
+    const flags = ["isMobile", "hasTouch"] as const;
+    const texts = ["browser", "platform"] as const;
+    const known = new Set<string>([...numbers, ...flags, ...texts, "area"]);
+    if (Object.keys(render).some((key) => !known.has(key)) ||
+        numbers.some((key) => render[key] !== undefined && !(Number.isFinite(render[key]) && (render[key] as number) > 0)) ||
+        flags.some((key) => render[key] !== undefined && typeof render[key] !== "boolean") ||
+        texts.some((key) => render[key] !== undefined && (typeof render[key] !== "string" || (render[key] as string).length > 200)) ||
+        (render.area !== undefined && !["viewport", "full_page", "element"].includes(render.area))) {
+      throw new Error("Invalid render info");
+    }
+    const json = JSON.stringify(render);
+    if (Buffer.byteLength(json) > MAX_RENDER_JSON) throw new Error("Invalid render info");
+    return json;
   }
 
   writeVisual(bytes: Buffer): string {

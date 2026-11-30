@@ -8,6 +8,10 @@ const MAX_COMPONENTS = 2_000;
 // A leading `//` (or a backslash, which URL parsing treats as `/`) would resolve to another host.
 const ROUTE = /^\/(?!\/)[^\s#\\]{0,2047}$/;
 
+export function isScreenRoute(value: unknown): value is string {
+  return typeof value === 'string' && ROUTE.test(value);
+}
+
 export type Locator =
   | { by: 'testid'; value: string; index: number }
   | { by: 'role'; role: string; name: string; index: number }

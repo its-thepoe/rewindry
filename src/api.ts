@@ -8,6 +8,7 @@ import type { Checkpoint, WorkspaceStore } from './store.ts';
 import { previewTargetRecords, primaryReplayed, type PreviewRecord } from './capture.ts';
 import { readGitHistory } from './git-history.ts';
 import { safePreviewFile } from './preview-files.ts';
+import { coverageDays } from './coverage.ts';
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const CHECKPOINT_ID = /^[a-f0-9-]{36}$/;
@@ -251,6 +252,8 @@ export class ViewerServer {
     const counts = new Map(summary.states.map((item) => [item.stateId, item]));
     return {
       profiles: summary.profiles,
+      // Live capture attempts per day for the last 14 days, so days without screens show why.
+      coverage: coverageDays(this.store, 14),
       states: this.store.listUiStates().filter((state) => counts.has(state.id)).map((state) => ({
         id: state.id, route: state.route, label: stateLabel(state.route, state.path), origin: state.origin, status: state.status,
         steps: state.path.length, frames: counts.get(state.id)!.frames, changed: counts.get(state.id)!.changed,

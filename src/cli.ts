@@ -13,6 +13,7 @@ import { ViewerServer } from './api.ts';
 import { installHookConfigs, uninstallHookConfigs } from './hooks.ts';
 import { installViteIntegration, uninstallViteIntegration } from './vite-install.ts';
 import { runBackfill } from './backfill.ts';
+import { screenHistoryLines } from './coverage.ts';
 
 type CliIo = { out: (line: string) => void; error: (line: string) => void };
 const defaultIo: CliIo = { out: console.log, error: console.error };
@@ -319,6 +320,8 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
       io.out('Agent boundary capture: unverified');
       io.out(response.status.visualCapture === 'configured_unverified'
         ? 'Visual capture: configured, verification pending' : 'Visual capture: unavailable');
+      if (response.status.screenHistory) for (const line of screenHistoryLines(response.status.screenHistory, command === 'doctor')) io.out(line);
+      if (command === 'doctor') for (const warning of response.status.captureSettingsWarnings ?? []) io.out(`Warning: ${warning}`);
       if (command === 'doctor') {
         io.out(`Socket: ${daemonSocketPath(dataDir)}`);
         io.out(`Observed writes: ${response.status.observedWrites}`);

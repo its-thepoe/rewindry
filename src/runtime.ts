@@ -7,6 +7,8 @@ import { WorkspaceStore, type Checkpoint } from './store.ts';
 import { TurnManager, type AgentEvent, type Clock } from './turn-manager.ts';
 import { captureUiHistory, type FrameRenderer, type UiCaptureSummary } from './ui-capture.ts';
 
+const STALE_CAPTURE_RUN_MS = 10 * 60_000;
+
 type PreviewSettings = {
   url: string; appId: string; route?: string; targets?: unknown; profiles?: unknown; capturePage?: PageCapture;
   // Per-screen history runs for configured projects; an injected preview opts in by supplying a renderer.
@@ -56,6 +58,8 @@ export class RewindryRuntime {
   }
 
   async start(): Promise<void> {
+    // A run left 'running' by a stopped daemon would otherwise look in progress forever.
+    this.store.interruptCaptureRuns(STALE_CAPTURE_RUN_MS);
     if (this.store.list().length === 0) this.store.snapshot('baseline');
     else if (this.store.list().at(-1)?.digest !== this.store.currentDigest()) this.turns.onWrite();
     await this.observer.start();
@@ -79,9 +83,13 @@ export class RewindryRuntime {
       retrySourceOnly,
     }).then((record) => {
       this.captureResults.set(checkpoint.id, record);
-      if (record.status === 'captured' && (preview.uiRenderer || preview.uiHistory)) void this.queueUiHistory(checkpoint, preview);
       return record;
-    }).finally(() => this.captureJobs.delete(checkpoint.id));
+    }).finally(() => {
+      this.captureJobs.delete(checkpoint.id);
+      // Screens start once the thumbnail job settles (never in parallel against one dev server), whatever its outcome:
+      // a failed or skipped thumbnail must not skip screen history. The source-only retry already had its screen run.
+      if (!retrySourceOnly && (preview.uiRenderer || preview.uiHistory)) void this.queueUiHistory(checkpoint, preview);
+    });
     this.captureJobs.set(checkpoint.id, job);
     return job;
   }

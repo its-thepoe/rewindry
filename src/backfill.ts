@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url';
 import { captureBackfillVariants, type BackfillCaptureOptions, type PreviewRecord } from './capture.ts';
 import { WorkspaceStore, namedViteConfig, type Checkpoint, type ViteConfigChoice } from './store.ts';
 import { captureUiHistory, type UiCaptureSummary } from './ui-capture.ts';
+import { CAPTURE_CONFIG_FILE } from './capture-config.ts';
 
 const BACKFILL_IDENTITY_PATH = '/__rewindry/backfill-preview';
 const PRIVATE_COMPONENT = /(?:^\.env(?:\..*)?$|secret|credential|private[-_]?key)/i;
@@ -298,6 +299,8 @@ export async function runBackfill(
   const capture = services.capture ?? captureBackfillVariants;
   const captureUi = services.captureUi ?? (services.startPreview ? undefined : captureUiHistory);
   const route = typeof config.preview?.route === 'string' ? config.preview.route : undefined;
+  // Lanes stay comparable only if old code is replayed at today's breakpoints, so the checkpoint's own copy is not used.
+  if (captureUi && existsSync(join(canonicalRoot, CAPTURE_CONFIG_FILE))) io.out(`Backfill: screens captured with today's ${CAPTURE_CONFIG_FILE}.`);
 
   for (let index = 0; index < checkpoints.length; index++) {
     const checkpoint = checkpoints[index]!;
