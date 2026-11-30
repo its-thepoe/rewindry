@@ -44,9 +44,26 @@
         </div>
 
         <p id="note" class="note" hidden></p>
+        <p id="run-note" class="note is-warn" hidden></p>
+        <p id="retired-note" class="note" hidden></p>
+
+        <div id="compare-bar" class="compare-bar" hidden>
+          <div id="compare-modes" class="segmented" role="group" aria-label="Compare mode">
+            <span class="segmented-pill" aria-hidden="true"></span>
+            <button class="segment" type="button" data-mode="side" aria-pressed="true">Side by side</button>
+            <button class="segment" type="button" data-mode="swipe" aria-pressed="false">Swipe</button>
+            <button class="segment" type="button" data-mode="onion" aria-pressed="false">Onion skin</button>
+            <button class="segment" type="button" data-mode="diff" aria-pressed="false">Difference</button>
+          </div>
+          <p id="compare-note" class="compare-note" hidden>Different capture settings: shown side by side only</p>
+        </div>
 
         <section class="stage" aria-live="polite">
           <div id="stage-message" class="stage-message">Loading history…</div>
+          <div id="stage-empty" class="stage-empty" hidden>
+            <span class="empty-arrow" aria-hidden="true">↗</span>
+            <p>No screens yet. Make a change with your agent while the dev server runs, and the first versions appear here.</p>
+          </div>
           <div id="stage-items" class="stage-items" hidden></div>
         </section>
 
@@ -54,8 +71,19 @@
           <div class="filmstrip-head">
             <h2 id="filmstrip-heading">Versions</h2>
             <span id="filmstrip-summary" class="summary"></span>
+            <div class="filmstrip-tools">
+              <div class="field field-inline" id="jump-field" hidden>
+                <label for="jump-date">Jump to date</label>
+                <select id="jump-date"></select>
+              </div>
+              <label class="toggle" id="gaps-field" hidden><input id="show-gaps" type="checkbox" /> Show gaps</label>
+            </div>
           </div>
-          <ol id="filmstrip" class="filmstrip"></ol>
+          <div id="coverage" class="coverage" hidden>
+            <ol id="coverage-days" class="coverage-days" aria-label="Capture coverage, last 14 days"></ol>
+            <p id="coverage-text" class="coverage-text"></p>
+          </div>
+          <ol id="filmstrip" class="filmstrip" aria-label="Versions, oldest first"></ol>
         </section>
       </main>
     </div>

@@ -329,9 +329,13 @@ test('screen history API is authenticated, GET-only and serves only referenced v
     const all = await (await get(`/api/history/frames?state=${dialog.id}`)).json() as { frames: Record<string, unknown>[] };
     assert.deepEqual(all.frames.find((frame) => frame.status === 'path_broken'), {
       checkpointId: second.id, iteration: 2, createdAt: second.createdAt, kind: 'agent_turn', profileId: 'desktop',
-      status: 'path_broken', captureMode: 'live', reason: 'Step 2 of 2: no recorded locator matched',
+      status: 'path_broken', captureMode: 'live', profileFingerprint: 'v3:desktop', render: {}, reason: 'Step 2 of 2: no recorded locator matched',
     });
+    assert.deepEqual(all.frames.filter((frame) => frame.imageUrl).map((frame) => [frame.imageFormat, frame.profileFingerprint]),
+      [['png', 'v3:mobile'], ['png', 'v3:mobile']]);
     const versions = await (await get(`/api/history/components?key=${encodeURIComponent('src/Dialog.tsx#Dialog')}&state=${dialog.id}&profile=mobile`)).json() as { versions: Record<string, unknown>[] };
+    assert.deepEqual(versions.versions.map((version) => [version.profileFingerprint, version.imageFormat, version.render]),
+      [['v3:mobile', 'png', {}], ['v3:mobile', 'png', {}], ['v3:mobile', 'png', {}]]);
     assert.deepEqual(versions.versions.map((version) => [version.iteration, version.occurrence, version.imageUrl, version.box]), [
       [1, 0, `/api/visuals/${cropA}.png`, box], [2, 0, `/api/visuals/${cropB}.png`, box], [2, 1, `/api/visuals/${cropA}.png`, box],
     ]);
@@ -359,6 +363,37 @@ test('screen history API is authenticated, GET-only and serves only referenced v
     assert.equal((await get(`/api/visuals/${cropB}.webp`)).status, 404, 'a PNG is not served under .webp');
     assert.equal((await get(`/api/visuals/${strayW}.webp`)).status, 404, 'an unreferenced WebP is never served');
     assert.equal((await get(`/api/visuals/..%2F${frameW}.webp`)).status, 404);
+
+    // Lanes: one per capture-settings fingerprint, with where each starts and ends and how it rendered.
+    const render = { width: 768, height: 1024, dpr: 1, isMobile: false, hasTouch: false, area: 'viewport' as const, browser: 'chromium 156.0', platform: 'darwin-arm64' };
+    store.recordScreenFrame({ checkpointId: first.id, stateId: dialog.id, profileId: 'tablet', profileFingerprint: 'v3:tablet', status: 'captured',
+      captureMode: 'live', imageDigest: frameA });
+    store.recordScreenFrame({ checkpointId: second.id, stateId: dialog.id, profileId: 'desktop', profileFingerprint: 'fedcba9876543210', status: 'not_applicable',
+      captureMode: 'live', reasonCode: 'declared_not_applicable', reason: 'Declared not applicable at Desktop', render });
+    const lanes = await (await get(`/api/history/lanes?state=${dialog.id}&profile=tablet`)).json();
+    assert.deepEqual(lanes, { lanes: [
+      { profileFingerprint: 'v3:tablet', firstIteration: 1, lastIteration: 1, frames: 1, render: {} },
+      { profileFingerprint: '0123456789abcdef', firstIteration: 2, lastIteration: 2, frames: 1, render: {} },
+    ] });
+    const gap = ((await (await get(`/api/history/frames?state=${dialog.id}&profile=desktop`)).json()) as { frames: Record<string, unknown>[] }).frames
+      .find((frame) => frame.status === 'not_applicable');
+    assert.deepEqual([gap?.reasonCode, gap?.render, gap?.imageUrl], ['declared_not_applicable', render, undefined]);
+    for (const path of ['/api/history/lanes', `/api/history/lanes?state=${dialog.id}`, `/api/history/lanes?state=${dialog.id}&profile=Bad!`]) {
+      assert.equal((await get(path)).status, 400, path);
+    }
+    assert.equal((await fetch(`${base}/api/history/lanes?state=${dialog.id}&profile=tablet`)).status, 401, 'lanes need the viewer cookie');
+    assert.equal((await fetch(`${base}/api/history/lanes?state=${dialog.id}&profile=tablet`, { method: 'POST', headers })).status, 405);
+
+    // The summary says how the newest update went, how many screens are retired, and lists milestones.
+    assert.deepEqual(Object.keys(await (await get('/api/history')).json()).sort(), ['components', 'coverage', 'milestones', 'profiles', 'retired', 'states']);
+    const run = store.beginCaptureRun(second.id, 'live');
+    store.finishCaptureRun(run, 'completed', { captured: 1, retired: 2 });
+    const down = store.beginCaptureRun(second.id, 'live');
+    store.finishCaptureRun(down, 'preview_unavailable', {}, 'Dev server not reachable at http://127.0.0.1:5173');
+    const withRuns = await (await get('/api/history')).json() as Record<string, unknown>;
+    assert.deepEqual([withRuns.retired, withRuns.milestones], [2, []]);
+    assert.deepEqual({ ...(withRuns.latestRun as Record<string, unknown>), startedAt: undefined },
+      { outcome: 'preview_unavailable', startedAt: undefined, iteration: 2, reason: 'Dev server not reachable at http://127.0.0.1:5173' });
     assert.equal((await get('/api/visuals/../index.sqlite')).status, 404);
     for (const path of ['/api/history/frames?state=not-a-state', `/api/history/frames?state=${dialog.id}&profile=Mobile!`,
       `/api/history/components?key=${'x'.repeat(513)}`, '/api/history/components', `/api/history/components?key=a%23B&state=bad`]) {

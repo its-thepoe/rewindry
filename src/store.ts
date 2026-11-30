@@ -85,6 +85,8 @@ export type ScreenFrameInput = {
 export type ScreenFrame = Omit<ScreenFrameInput, "components"> & { capturedAt: string };
 export type ComponentVersion = ComponentVersionInput & {
   checkpointId: string; stateId: string; profileId: string; profileFingerprint: string; captureMode: "live" | "replayed";
+  // The render settings of the frame the crop was cut from.
+  render?: RenderInfo;
 };
 export type CaptureRunMode = "live" | "replayed" | "milestone";
 export type CaptureRunOutcome = "running" | "completed" | "preview_unavailable" | "source_moved" | "error";
@@ -832,7 +834,7 @@ export class WorkspaceStore {
 
   listComponentVersions(componentKey: string, profileId?: string): ComponentVersion[] {
     const rows = this.database().prepare(`
-      SELECT component_versions.*, screen_frames.capture_mode, screen_frames.profile_fingerprint FROM component_versions
+      SELECT component_versions.*, screen_frames.capture_mode, screen_frames.profile_fingerprint, screen_frames.render_json FROM component_versions
       JOIN checkpoints ON checkpoints.id = component_versions.checkpoint_id
       JOIN screen_frames USING (checkpoint_id, state_id, profile_id)
       WHERE component_key = ? AND (? IS NULL OR component_versions.profile_id = ?)
@@ -843,6 +845,7 @@ export class WorkspaceStore {
       componentKey: row.component_key as string, occurrence: row.occurrence as number, cropDigest: row.crop_digest as string,
       box: JSON.parse(row.box_json as string) as VisualBox, captureMode: row.capture_mode as ComponentVersion["captureMode"],
       profileFingerprint: row.profile_fingerprint as string, imageFormat: row.image_format as ImageFormat,
+      render: JSON.parse(row.render_json as string) as RenderInfo,
       ...(row.pixel_digest ? { pixelDigest: row.pixel_digest as string } : {}),
       ...(row.unchanged_from ? { unchangedFrom: row.unchanged_from as string } : {}),
     }));

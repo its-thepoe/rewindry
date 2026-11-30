@@ -149,7 +149,8 @@ test('a dialog learned once keeps its own per-breakpoint history after the brows
         await page.getByLabel('Breakpoint').selectOption('mobile');
         await page.waitForFunction(() => document.querySelectorAll('.filmstrip .frame').length === 2);
         // Only real changes: iterations 2 and 3. Iteration 4 (comment only) is hidden as unchanged.
-        assert.deepEqual(await cards.locator('span').allInnerTexts(), ['Iteration 2', 'Iteration 3']);
+        // textContent: off-screen cards skip rendering (content-visibility: auto), which empties innerText.
+        assert.deepEqual(await cards.locator('span').allTextContents(), ['Iteration 2', 'Iteration 3']);
         assert.match(await page.locator('#filmstrip-summary').innerText(), /2 versions · 1 unchanged update hidden/);
         assert.equal(await page.getByLabel('Screen').inputValue(), dialogState.id);
         const shown = page.locator('.stage-items img');
@@ -184,7 +185,7 @@ test('a dialog learned once keeps its own per-breakpoint history after the brows
         for (const value of ['0', '2']) {
           await instance.selectOption(value);
           await page.waitForFunction(() => document.querySelectorAll('.filmstrip .frame').length > 0);
-          const iterations = await cards.locator('span').allInnerTexts();
+          const iterations = await cards.locator('span').allTextContents();
           assert.equal(new Set(iterations).size, iterations.length, `instance ${value}: ${iterations.join(', ')}`);
         }
         await component.selectOption({ label: await component.locator('option', { hasText: 'ItemDialog' }).innerText() });
@@ -196,7 +197,7 @@ test('a dialog learned once keeps its own per-breakpoint history after the brows
         await page.getByLabel('Screen').selectOption(dialogState.id);
         await page.getByLabel('Breakpoint').selectOption('desktop');
         await page.waitForFunction(() => document.querySelectorAll('.filmstrip .frame').length === 2);
-        assert.match(await page.locator('.filmstrip .frame small').first().innerText(), /^Desktop/);
+        assert.match(await page.locator('.filmstrip .frame small').first().textContent() ?? '', /^Desktop/);
         const screenImage = await page.locator('.stage-items img').evaluate((image: HTMLImageElement) => image.complete ? image.naturalWidth : new Promise((done) => { image.onload = () => done(image.naturalWidth); }));
         assert.equal(screenImage, 1440, 'screen zoom shows the full desktop frame');
 

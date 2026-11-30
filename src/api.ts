@@ -150,7 +150,9 @@ export class ViewerServer {
         const iterations = this.iterations();
         return this.json(response, { frames: this.store.listScreenFrames(stateId, profileId ?? undefined).map((frame) => ({
           checkpointId: frame.checkpointId, ...iterations.get(frame.checkpointId), profileId: frame.profileId, status: frame.status,
-          captureMode: frame.captureMode,
+          captureMode: frame.captureMode, profileFingerprint: frame.profileFingerprint, render: frame.render ?? {},
+          ...(frame.imageFormat ? { imageFormat: frame.imageFormat } : {}),
+          ...(frame.reasonCode ? { reasonCode: frame.reasonCode } : {}),
           ...(frame.reason ? { reason: frame.reason } : {}),
           ...(frame.unchangedFrom ? { unchangedFrom: frame.unchangedFrom, unchangedFromIteration: iterations.get(frame.unchangedFrom)?.iteration } : {}),
           ...(frame.imageDigest ? { imageUrl: `/api/visuals/${frame.imageDigest}.${frame.imageFormat ?? 'png'}` } : {}),
@@ -168,9 +170,16 @@ export class ViewerServer {
         return this.json(response, { versions: versions.map((version) => ({
           checkpointId: version.checkpointId, ...iterations.get(version.checkpointId), stateId: version.stateId,
           profileId: version.profileId, occurrence: version.occurrence, box: version.box, captureMode: version.captureMode,
+          profileFingerprint: version.profileFingerprint, imageFormat: version.imageFormat, render: version.render ?? {},
           ...(version.unchangedFrom ? { unchangedFrom: version.unchangedFrom, unchangedFromIteration: iterations.get(version.unchangedFrom)?.iteration } : {}),
           imageUrl: `/api/visuals/${version.cropDigest}.${version.imageFormat ?? 'png'}`,
         })) });
+      }
+      if (url.pathname === '/api/history/lanes') {
+        const stateId = url.searchParams.get('state') ?? '';
+        const profileId = url.searchParams.get('profile');
+        if (!CHECKPOINT_ID.test(stateId) || profileId === null || !VISUAL_ID.test(profileId)) return this.respond(response, 400, 'Invalid history filter');
+        return this.json(response, { lanes: this.lanes(stateId, profileId) });
       }
       const visualMatch = /^\/api\/visuals\/([a-f0-9]{64})\.(png|webp)$/.exec(url.pathname);
       if (visualMatch) {
@@ -252,13 +261,42 @@ export class ViewerServer {
       [checkpoint.id, { iteration: index + 1, createdAt: checkpoint.createdAt, kind: checkpoint.kind }]));
   }
 
+  // The capture settings (lanes) one screen has had at one breakpoint, oldest first, so the viewer can mark
+  // where settings changed. A lane's render info is taken from its newest frame that recorded one.
+  private lanes(stateId: string, profileId: string) {
+    const iterations = this.iterations();
+    const lanes = new Map<string, { profileFingerprint: string; firstIteration: number; lastIteration: number; frames: number; render: Record<string, unknown> }>();
+    for (const frame of this.store.listScreenFrames(stateId, profileId)) {
+      const iteration = iterations.get(frame.checkpointId)?.iteration ?? 0;
+      const lane = lanes.get(frame.profileFingerprint) ??
+        { profileFingerprint: frame.profileFingerprint, firstIteration: iteration, lastIteration: iteration, frames: 0, render: {} };
+      lane.frames++;
+      lane.firstIteration = Math.min(lane.firstIteration, iteration);
+      lane.lastIteration = Math.max(lane.lastIteration, iteration);
+      if (frame.render && Object.keys(frame.render).length) lane.render = frame.render;
+      lanes.set(frame.profileFingerprint, lane);
+    }
+    return [...lanes.values()].sort((a, b) => a.firstIteration - b.firstIteration);
+  }
+
   private historySummary() {
     const summary = this.store.historySummary();
     const counts = new Map(summary.states.map((item) => [item.stateId, item]));
+    const iterations = this.iterations();
+    const live = this.store.listCaptureRuns({ limit: 50 }).filter((run) => run.captureMode === 'live');
+    const latest = live[0];
     return {
       profiles: summary.profiles,
       // Live capture attempts per day for the last 14 days, so days without screens show why.
       coverage: coverageDays(this.store, 14),
+      ...(latest ? { latestRun: {
+        outcome: latest.outcome, startedAt: latest.startedAt, iteration: iterations.get(latest.checkpointId)?.iteration,
+        ...(latest.reason ? { reason: latest.reason } : {}),
+      } } : {}),
+      // Learned screens the newest completed update left out after their path kept failing.
+      retired: live.find((run) => run.outcome === 'completed')?.counts.retired ?? 0,
+      // Named, pinned iterations (plan 004 phase 8).
+      milestones: [],
       states: this.store.listUiStates().filter((state) => counts.has(state.id)).map((state) => ({
         id: state.id, route: state.route, label: stateLabel(state.route, state.path), origin: state.origin, status: state.status,
         steps: state.path.length, frames: counts.get(state.id)!.frames, changed: counts.get(state.id)!.changed,
