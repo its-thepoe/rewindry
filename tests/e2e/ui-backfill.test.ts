@@ -89,8 +89,9 @@ test('backfill replays a learned dialog onto older checkpoints as labelled per-c
       await component.selectOption({ label: await component.locator('option', { hasText: 'ItemDialog' }).innerText() });
       await page.getByLabel('Breakpoint').selectOption('mobile');
       await page.waitForFunction(() => document.querySelectorAll('.filmstrip .frame').length === 2);
-      assert.deepEqual(await page.locator('.filmstrip .frame span').allInnerTexts(), ['Iteration 1', 'Iteration 2']);
-      for (const text of await page.locator('.filmstrip .frame small').allInnerTexts()) assert.match(text, /Replayed from saved source/);
+      // textContent: cards outside the strip's visible area skip rendering (content-visibility: auto), which empties innerText.
+      assert.deepEqual(await page.locator('.filmstrip .frame span').allTextContents(), ['Iteration 1', 'Iteration 2']);
+      for (const text of await page.locator('.filmstrip .frame small').allTextContents()) assert.match(text, /Replayed from saved source/);
       assert.match(await page.locator('.stage-items .replay-note').innerText(), /saved files/);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
     } finally {
