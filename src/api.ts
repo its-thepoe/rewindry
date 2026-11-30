@@ -175,6 +175,20 @@ export class ViewerServer {
           imageUrl: `/api/visuals/${version.cropDigest}.${version.imageFormat ?? 'png'}`,
         })) });
       }
+      if (url.pathname === '/api/milestones') return this.json(response, { milestones: this.milestones() });
+      if (url.pathname === '/api/milestones/frames') {
+        const milestoneId = url.searchParams.get('milestone') ?? '';
+        const stateId = url.searchParams.get('state');
+        if (!CHECKPOINT_ID.test(milestoneId) || (stateId !== null && !CHECKPOINT_ID.test(stateId))) return this.respond(response, 400, 'Invalid milestone filter');
+        if (!this.store.listMilestones().some((milestone) => milestone.id === milestoneId)) return this.respond(response, 404, 'Milestone not found');
+        return this.json(response, { frames: this.store.listMilestoneFrames(milestoneId)
+          .filter((frame) => stateId === null || frame.stateId === stateId)
+          .map((frame) => ({
+            stateId: frame.stateId, kind: frame.kind, label: frame.label, status: frame.status, captureMode: frame.captureMode, render: frame.render,
+            ...(frame.reason ? { reason: frame.reason } : {}),
+            ...(frame.imageDigest ? { imageUrl: `/api/visuals/${frame.imageDigest}.${this.store.visualFormat(frame.imageDigest) ?? 'png'}` } : {}),
+          })) });
+      }
       if (url.pathname === '/api/history/lanes') {
         const stateId = url.searchParams.get('state') ?? '';
         const profileId = url.searchParams.get('profile');
@@ -279,6 +293,19 @@ export class ViewerServer {
     return [...lanes.values()].sort((a, b) => a.firstIteration - b.firstIteration);
   }
 
+  private milestones() {
+    const iterations = this.iterations();
+    return this.store.listMilestones().map((milestone) => {
+      const frames = this.store.listMilestoneFrames(milestone.id);
+      return {
+        id: milestone.id, checkpointId: milestone.checkpointId, iteration: iterations.get(milestone.checkpointId)?.iteration,
+        name: milestone.name, verdict: milestone.verdict, createdAt: milestone.createdAt, ...(milestone.note ? { note: milestone.note } : {}),
+        frames: frames.length, captured: frames.filter((frame) => frame.status === 'captured').length,
+        captureMode: frames[0]?.captureMode ?? 'live',
+      };
+    });
+  }
+
   private historySummary() {
     const summary = this.store.historySummary();
     const counts = new Map(summary.states.map((item) => [item.stateId, item]));
@@ -295,8 +322,8 @@ export class ViewerServer {
       } } : {}),
       // Learned screens the newest completed update left out after their path kept failing.
       retired: live.find((run) => run.outcome === 'completed')?.counts.retired ?? 0,
-      // Named, pinned iterations (plan 004 phase 8).
-      milestones: [],
+      // Named, pinned iterations with their sharp frames and width sweep.
+      milestones: this.milestones(),
       states: this.store.listUiStates().filter((state) => counts.has(state.id)).map((state) => ({
         id: state.id, route: state.route, label: stateLabel(state.route, state.path), origin: state.origin, status: state.status,
         steps: state.path.length, frames: counts.get(state.id)!.frames, changed: counts.get(state.id)!.changed,

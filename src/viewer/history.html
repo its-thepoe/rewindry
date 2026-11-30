@@ -47,6 +47,16 @@
         <p id="run-note" class="note is-warn" hidden></p>
         <p id="retired-note" class="note" hidden></p>
 
+        <div id="milestone-bar" class="milestone-bar" hidden>
+          <p id="milestone-title" class="milestone-title"></p>
+          <div id="milestone-views" class="segmented" role="group" aria-label="Milestone view">
+            <span class="segmented-pill" aria-hidden="true"></span>
+            <button class="segment" type="button" data-view="frame" aria-pressed="true">Frame</button>
+            <button class="segment" type="button" data-view="sharp" aria-pressed="false">Sharp (2×)</button>
+            <button class="segment" type="button" data-view="sweep" aria-pressed="false">Width sweep</button>
+          </div>
+        </div>
+
         <div id="compare-bar" class="compare-bar" hidden>
           <div id="compare-modes" class="segmented" role="group" aria-label="Compare mode">
             <span class="segmented-pill" aria-hidden="true"></span>
@@ -76,6 +86,7 @@
                 <label for="jump-date">Jump to date</label>
                 <select id="jump-date"></select>
               </div>
+              <label class="toggle" id="milestones-field" hidden><input id="milestones-only" type="checkbox" /> Milestones only</label>
               <label class="toggle" id="gaps-field" hidden><input id="show-gaps" type="checkbox" /> Show gaps</label>
             </div>
           </div>

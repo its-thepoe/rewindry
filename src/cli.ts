@@ -14,6 +14,7 @@ import { installHookConfigs, uninstallHookConfigs } from './hooks.ts';
 import { installViteIntegration, uninstallViteIntegration } from './vite-install.ts';
 import { runBackfill } from './backfill.ts';
 import { screenHistoryLines } from './coverage.ts';
+import { runMilestone } from './milestone.ts';
 
 type CliIo = { out: (line: string) => void; error: (line: string) => void };
 const defaultIo: CliIo = { out: console.log, error: console.error };
@@ -181,6 +182,13 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
     }
     const root = option(rest, '--root', process.cwd());
     const dataDir = option(rest, '--data-dir', userDataDir());
+    if (command === 'milestone') {
+      const store = new WorkspaceStore(root);
+      store.initialize();
+      // --root and --data-dir can sit anywhere; the milestone arguments are what remains, in order.
+      const own = rest.filter((value, index) => !['--root', '--data-dir'].includes(value) && !['--root', '--data-dir'].includes(rest[index - 1] ?? ''));
+      return await runMilestone(root, own, io, store);
+    }
     if (command === 'backfill') {
       if (!rest.includes('--run-historical-source')) {
         io.error('Backfill executes each checkpoint’s saved Vite config and application source in a temporary directory. Re-run with --run-historical-source to acknowledge historical code execution.');
@@ -329,7 +337,7 @@ export async function runCli(args: string[], io: CliIo = defaultIo): Promise<num
       }
       return 0;
     }
-    io.error('Usage: rewindry <setup|serve|viewer|backfill|status|doctor|uninstall> [--dry-run] [--hooks] [--rebind-moved] [--run-historical-source] [--last N] [--root PATH] [--data-dir PATH]');
+    io.error('Usage: rewindry <setup|serve|viewer|backfill|milestone|status|doctor|uninstall> [--dry-run] [--hooks] [--rebind-moved] [--run-historical-source] [--last N] [--root PATH] [--data-dir PATH]');
     return 2;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

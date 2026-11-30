@@ -392,6 +392,26 @@ test('screen history API is authenticated, GET-only and serves only referenced v
     store.finishCaptureRun(down, 'preview_unavailable', {}, 'Dev server not reachable at http://127.0.0.1:5173');
     const withRuns = await (await get('/api/history')).json() as Record<string, unknown>;
     assert.deepEqual([withRuns.retired, withRuns.milestones], [2, []]);
+
+    // Milestones: listed with their iteration and frame counts; frames only for a known milestone, images only if referenced.
+    const milestone = store.addMilestone({ checkpointId: second.id, name: 'Dialog v2', verdict: 'approved', note: 'Approved in review' });
+    const sharp = store.writeVisual(Buffer.from('sharp-png'), 'png');
+    store.recordMilestoneFrame({ milestoneId: milestone.id, stateId: dialog.id, kind: 'profile', label: 'mobile', status: 'captured', imageDigest: sharp,
+      captureMode: 'live', render: { width: 390, height: 844, dpr: 2 } });
+    store.recordMilestoneFrame({ milestoneId: milestone.id, stateId: dialog.id, kind: 'sweep', label: '600', status: 'not_applicable', reason: 'Hidden at 600 px',
+      captureMode: 'live', render: { width: 600, height: 900, dpr: 1 } });
+    const listed = await (await get('/api/milestones')).json() as { milestones: Record<string, unknown>[] };
+    assert.deepEqual(listed.milestones.map(({ createdAt: _createdAt, ...rest }) => rest), [{ id: milestone.id, checkpointId: second.id, iteration: 2, name: 'Dialog v2',
+      verdict: 'approved', note: 'Approved in review', frames: 2, captured: 1, captureMode: 'live' }]);
+    assert.equal(((await (await get('/api/history')).json()) as { milestones: unknown[] }).milestones.length, 1);
+    const milestoneFrames = await (await get(`/api/milestones/frames?milestone=${milestone.id}&state=${dialog.id}`)).json() as { frames: Record<string, unknown>[] };
+    assert.deepEqual(milestoneFrames.frames.map((frame) => [frame.kind, frame.label, frame.status, frame.imageUrl ?? frame.reason]),
+      [['profile', 'mobile', 'captured', `/api/visuals/${sharp}.png`], ['sweep', '600', 'not_applicable', 'Hidden at 600 px']]);
+    assert.equal((await get(`/api/visuals/${sharp}.png`)).status, 200, 'a milestone image is servable');
+    assert.equal((await get(`/api/milestones/frames?milestone=${first.id}`)).status, 404);
+    assert.equal((await get('/api/milestones/frames?milestone=bad')).status, 400);
+    assert.equal((await fetch(`${base}/api/milestones`)).status, 401);
+    assert.equal((await fetch(`${base}/api/milestones`, { method: 'POST', headers })).status, 405, 'milestones are made from the CLI, never the viewer');
     assert.deepEqual({ ...(withRuns.latestRun as Record<string, unknown>), startedAt: undefined },
       { outcome: 'preview_unavailable', startedAt: undefined, iteration: 2, reason: 'Dev server not reachable at http://127.0.0.1:5173' });
     assert.equal((await get('/api/visuals/../index.sqlite')).status, 404);

@@ -106,6 +106,17 @@ export type MilestoneFrameInput = {
 };
 export type MilestoneFrame = MilestoneFrameInput;
 
+// A milestone's name is 1 to 120 characters and its note at most 2,000, both trimmed; the verdict is one of four.
+// Checked before any capture starts, so a bad name never costs a capture run.
+export function checkMilestoneInput(input: { checkpointId: string; name: unknown; note?: unknown; verdict: unknown }): { name: string; note?: string } {
+  const name = typeof input.name === "string" ? input.name.trim() : "";
+  const note = typeof input.note === "string" && input.note.trim() ? input.note.trim() : undefined;
+  if (!CHECKPOINT_ID.test(input.checkpointId) || name.length < 1 || name.length > 120 ||
+      (input.note !== undefined && typeof input.note !== "string") || (note?.length ?? 0) > 2000 ||
+      !MILESTONE_VERDICTS.includes(input.verdict as MilestoneVerdict)) throw new Error("Invalid milestone");
+  return { name, ...(note ? { note } : {}) };
+}
+
 // Frames written before schema v4, and frames from profiles whose settings have not changed since, share the
 // lane `v3:<profile id>`. New profile settings get a hashed fingerprint (Phase 3 of plan 004).
 export function legacyProfileFingerprint(profileId: string): string {
@@ -905,11 +916,7 @@ export class WorkspaceStore {
   }
 
   addMilestone(input: { checkpointId: string; name: string; note?: string; verdict: MilestoneVerdict }): Milestone {
-    const name = typeof input.name === "string" ? input.name.trim() : "";
-    const note = typeof input.note === "string" && input.note.trim() ? input.note.trim() : undefined;
-    if (!CHECKPOINT_ID.test(input.checkpointId) || name.length < 1 || name.length > 120 ||
-        (input.note !== undefined && typeof input.note !== "string") || (note?.length ?? 0) > 2000 ||
-        !MILESTONE_VERDICTS.includes(input.verdict)) throw new Error("Invalid milestone");
+    const { name, note } = checkMilestoneInput(input);
     const milestone: Milestone = {
       id: randomUUID(), checkpointId: input.checkpointId, name, verdict: input.verdict, createdAt: new Date().toISOString(),
       ...(note ? { note } : {}),

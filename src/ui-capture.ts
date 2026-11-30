@@ -14,7 +14,7 @@ import { LANDING_SET, projectRelativeKey, replayStart, type InteractionStep, typ
 export { DEFAULT_PROFILES, normalizeProfiles, profileFingerprint, type CaptureProfile } from './capture-config.ts';
 export const MAX_FRAMES_PER_CHECKPOINT = 36;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
-const MAX_VISUAL_BYTES = 256 * 1024 * 1024;
+export const MAX_VISUAL_BYTES = 256 * 1024 * 1024;
 const MAX_COMPONENTS_PER_FRAME = 400;
 const MAX_SCROLL_SHOTS = 8;
 
@@ -157,7 +157,7 @@ export function pickCropSources(shots: { image: { width: number; height: number 
   return [...chosen.values()].filter((item) => item.area > 0).map(({ whole: _whole, area: _area, ...item }) => item);
 }
 
-function sameOrigin(route: string, base: URL): URL | undefined {
+export function sameOrigin(route: string, base: URL): URL | undefined {
   try {
     const url = localPreview(new URL(route, base).toString());
     return url.origin === base.origin ? url : undefined;

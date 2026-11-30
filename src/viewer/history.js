@@ -27,6 +27,11 @@ const elements = {
   coverage: document.getElementById('coverage'),
   coverageDays: document.getElementById('coverage-days'),
   coverageText: document.getElementById('coverage-text'),
+  milestoneBar: document.getElementById('milestone-bar'),
+  milestoneTitle: document.getElementById('milestone-title'),
+  milestoneViews: document.getElementById('milestone-views'),
+  milestonesField: document.getElementById('milestones-field'),
+  milestonesOnly: document.getElementById('milestones-only'),
 };
 
 const state = {
@@ -42,6 +47,13 @@ const state = {
   indexById: new Map(),
   selected: [],
   showGaps: false,
+  milestonesOnly: false,
+  milestoneView: 'frame',
+  sweepWidth: '',
+  milestoneByCheckpoint: new Map(),
+  milestoneFrames: new Map(),
+  knownMilestones: undefined,
+  freshMilestones: new Set(),
   mode: 'side',
   split: 50,
   mix: 50,
@@ -118,6 +130,7 @@ async function loadSummary() {
     const url = recordsUrl();
     const [summary, records] = await Promise.all([json('/api/history'), url ? json(url).catch(() => undefined) : undefined]);
     state.summary = summary;
+    indexMilestones();
     renderNotices();
     renderCoverage();
     const hasComponents = state.summary.components.length > 0;
@@ -265,6 +278,20 @@ function updateProfiles() {
 }
 
 const isGap = (record) => !record.imageUrl && GAP_STATUSES.has(record.status);
+const VERDICTS = { explored: 'Explored', rejected: 'Rejected', approved: 'Approved', shipped: 'Shipped' };
+
+// The newest milestone per iteration marks its cards. Milestones that appear while the page is open (a refresh
+// from the event stream) are remembered, so their star can glow once.
+function indexMilestones() {
+  const milestones = state.summary.milestones ?? [];
+  state.milestoneByCheckpoint = new Map(milestones.map((milestone) => [milestone.checkpointId, milestone]));
+  const ids = new Set(milestones.map((milestone) => milestone.id));
+  state.freshMilestones = state.knownMilestones ? new Set([...ids].filter((id) => !state.knownMilestones.has(id))) : new Set();
+  state.knownMilestones = ids;
+  state.milestoneFrames.clear();
+  elements.milestonesField.hidden = !milestones.length;
+  if (!milestones.length) state.milestonesOnly = elements.milestonesOnly.checked = false;
+}
 
 function render() {
   const inScope = state.records.filter((record) =>
@@ -277,6 +304,7 @@ function render() {
   const showGaps = state.showGaps && state.zoom === 'screen';
   // The visible list is derived here from the records and the toggle; nothing else keeps a copy in sync.
   state.items = inScope.filter((record) => (record.imageUrl && !record.unchangedFrom) || (showGaps && isGap(record)))
+    .filter((record) => !state.milestonesOnly || (!isGap(record) && state.milestoneByCheckpoint.has(record.checkpointId)))
     .map((record) => ({ ...record, id: `${record.checkpointId}:${record.profileId}`, gap: !record.imageUrl }));
   state.itemsById = new Map(state.items.map((item) => [item.id, item]));
   state.indexById = new Map(state.items.map((item, index) => [item.id, index]));
@@ -286,7 +314,12 @@ function render() {
   if (count('failed')) parts.push(`${count('failed')} failed`);
   if (count('skipped')) parts.push(`${count('skipped')} skipped`);
   if (count('not_applicable')) parts.push(`${count('not_applicable')} not applicable`);
+  if (state.milestonesOnly) parts.push(`showing ${plural(state.items.filter((item) => !item.gap).length, 'milestone')}`);
   elements.filmstripSummary.textContent = parts.join(' · ');
+  if (state.milestonesOnly && !state.items.some((item) => !item.gap)) {
+    renderEmpty('No milestone has a version in this selection.', { keepSummary: true });
+    return;
+  }
   if (!images.length) {
     // A breakpoint with only gaps says why, using the newest gap's reason.
     const latest = gaps.at(-1);
@@ -299,7 +332,7 @@ function render() {
     return;
   }
   state.selected = state.selected.filter((id) => state.itemsById.get(id) && !state.itemsById.get(id).gap);
-  if (!state.selected.length) state.selected = [images.map((record) => `${record.checkpointId}:${record.profileId}`).at(-1)];
+  if (!state.selected.length) state.selected = [state.items.filter((item) => !item.gap).at(-1).id];
   renderFilmstrip();
   renderStage();
 }
@@ -316,6 +349,7 @@ function renderEmpty(message, options = {}) {
   elements.compareBar.hidden = true;
   elements.stageItems.hidden = true;
   elements.stageItems.replaceChildren();
+  elements.milestoneBar.hidden = true;
   elements.stageEmpty.hidden = !options.firstRun;
   elements.stageMessage.hidden = !!options.firstRun;
   elements.stageMessage.textContent = message;
@@ -369,6 +403,23 @@ function frameCard(item, marks) {
   const meta = document.createElement('small');
   meta.textContent = caption(item);
   card.append(image, title, meta);
+  const milestone = state.milestoneByCheckpoint.get(item.checkpointId);
+  if (milestone) {
+    // Text carries the meaning; the star and chip only make it findable at a glance.
+    card.classList.add('is-milestone');
+    const star = document.createElement('i');
+    star.className = `star${state.freshMilestones.has(milestone.id) ? ' is-new' : ''}`;
+    star.textContent = '\u2605';
+    star.setAttribute('aria-hidden', 'true');
+    const line = document.createElement('small');
+    line.className = 'milestone-line';
+    const verdict = document.createElement('b');
+    verdict.className = 'verdict';
+    verdict.dataset.verdict = milestone.verdict;
+    verdict.textContent = VERDICTS[milestone.verdict];
+    line.append(`Milestone: ${milestone.name} `, verdict);
+    card.append(star, line);
+  }
   if (marks.laneStart) {
     card.classList.add('lane-start');
     card.title = `Capture settings changed: ${marks.laneStart}`;
@@ -495,6 +546,7 @@ function renderFilmstrip() {
 function select(id) {
   if (!state.itemsById.get(id) || state.itemsById.get(id).gap) return;
   state.selected = [id];
+  state.sweepWidth = '';
   renderFilmstrip();
   renderStage();
 }
@@ -753,8 +805,151 @@ function diffView(items) {
   return figure;
 }
 
+// A single version from a milestone iteration offers its sharp frame and its width sweep.
+function renderMilestoneBar(items) {
+  const milestone = items.length === 1 ? state.milestoneByCheckpoint.get(items[0].checkpointId) : undefined;
+  elements.milestoneBar.hidden = !milestone;
+  if (!milestone) return undefined;
+  elements.milestoneTitle.replaceChildren();
+  const star = document.createElement('span');
+  star.className = 'star';
+  star.setAttribute('aria-hidden', 'true');
+  star.textContent = '\u2605';
+  const verdict = document.createElement('b');
+  verdict.className = 'verdict';
+  verdict.dataset.verdict = milestone.verdict;
+  verdict.textContent = VERDICTS[milestone.verdict];
+  elements.milestoneTitle.append(star, ` Milestone: ${milestone.name} `, verdict);
+  if (milestone.note) {
+    const note = document.createElement('span');
+    note.className = 'milestone-note';
+    note.textContent = milestone.note;
+    elements.milestoneTitle.append(note);
+  }
+  const buttons = [...elements.milestoneViews.querySelectorAll('.segment')];
+  for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.view === state.milestoneView));
+  elements.milestoneViews.style.setProperty('--count', '3');
+  elements.milestoneViews.style.setProperty('--index', String(buttons.findIndex((button) => button.dataset.view === state.milestoneView)));
+  return milestone;
+}
+
+async function milestoneFrames(milestone, stateId) {
+  const key = `${milestone.id}:${stateId}`;
+  if (!state.milestoneFrames.has(key)) {
+    state.milestoneFrames.set(key, json(`/api/milestones/frames?milestone=${encodeURIComponent(milestone.id)}&state=${encodeURIComponent(stateId)}`)
+      .then((body) => body.frames).catch(() => []));
+  }
+  return state.milestoneFrames.get(key);
+}
+
+function frameStatusText(frame) {
+  if (frame.status === 'not_applicable') return frame.reason ?? 'Not applicable';
+  return frame.reason ?? (frame.status === 'path_broken' ? 'Could not reach this screen' : 'Capture failed');
+}
+
+function milestoneView(milestone, item) {
+  const figure = document.createElement('figure');
+  const body = document.createElement('div');
+  body.className = 'stage-image';
+  body.textContent = 'Loading milestone frames…';
+  figure.append(body);
+  const view = state.milestoneView;
+  const opened = state.sweepWidth;
+  const stateId = item.stateId ?? state.stateId;
+  void milestoneFrames(milestone, stateId).then((frames) => {
+    if (state.milestoneView !== view || state.sweepWidth !== opened || !figure.isConnected) return;
+    body.replaceChildren();
+    if (view === 'sharp' || opened) {
+      const frame = view === 'sharp'
+        ? frames.find((candidate) => candidate.kind === 'profile' && candidate.label === item.profileId)
+        : frames.find((candidate) => candidate.kind === 'sweep' && candidate.label === opened);
+      if (opened) {
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.className = 'back-button';
+        back.textContent = '\u2190 All widths';
+        back.addEventListener('click', () => { state.sweepWidth = ''; renderStage(true); });
+        figure.prepend(back);
+      }
+      if (!frame?.imageUrl) {
+        body.textContent = frame ? frameStatusText(frame) : `No sharp frame at ${profileLabel(item.profileId)} for this screen.`;
+        return;
+      }
+      const image = document.createElement('img');
+      image.src = frame.imageUrl;
+      image.alt = `${milestone.name}, ${opened ? `${opened} px wide` : `${profileLabel(item.profileId)} at ${frame.render.dpr ?? 2}×`}`;
+      body.append(image);
+      const caption = document.createElement('figcaption');
+      const row = document.createElement('div');
+      row.className = 'caption-row';
+      const title = document.createElement('strong');
+      title.textContent = opened ? `${opened} px` : `Sharp (${frame.render.dpr ?? 2}\u00d7) · ${profileLabel(item.profileId)}`;
+      const meta = document.createElement('span');
+      meta.textContent = `${frame.render.width}\u00d7${frame.render.height} CSS px · lossless PNG${frame.captureMode === 'replayed' ? ' · Replayed from saved source' : ''}`;
+      row.append(title, meta);
+      caption.append(row);
+      figure.append(caption);
+      return;
+    }
+    // The width sweep as a contact sheet: every width, scaled to fit, each opening full size.
+    const sweep = frames.filter((frame) => frame.kind === 'sweep');
+    if (!sweep.length) {
+      body.textContent = 'This milestone has no width sweep for this screen.';
+      return;
+    }
+    const sheet = document.createElement('ol');
+    sheet.className = 'contact-sheet';
+    sheet.setAttribute('aria-label', 'Width sweep');
+    sheet.append(...sweep.map((frame) => {
+      const entry = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'sweep-cell';
+      button.dataset.width = frame.label;
+      button.disabled = !frame.imageUrl;
+      if (frame.imageUrl) {
+        const image = document.createElement('img');
+        image.src = frame.imageUrl;
+        image.alt = '';
+        image.loading = 'lazy';
+        image.decoding = 'async';
+        button.append(image);
+      } else {
+        const gap = document.createElement('small');
+        gap.textContent = frameStatusText(frame);
+        button.append(gap);
+      }
+      const label = document.createElement('span');
+      label.textContent = `${frame.label} px`;
+      button.append(label);
+      button.setAttribute('aria-label', frame.imageUrl ? `Open ${frame.label} px` : `${frame.label} px: ${frameStatusText(frame)}`);
+      button.addEventListener('click', () => { state.sweepWidth = frame.label; renderStage(true); });
+      entry.append(button);
+      return entry;
+    }));
+    body.replaceWith(sheet);
+  });
+  return figure;
+}
+
 function renderStage(entering = false) {
   const items = state.selected.map((id) => state.itemsById.get(id)).filter(Boolean);
+  const milestone = renderMilestoneBar(items);
+  if (milestone && state.milestoneView !== 'frame') {
+    elements.compareBar.hidden = true;
+    elements.stageMessage.hidden = true;
+    elements.stageEmpty.hidden = true;
+    elements.stageItems.hidden = false;
+    elements.stageItems.classList.remove('is-compare');
+    elements.stageItems.dataset.mode = state.milestoneView;
+    elements.stageItems.replaceChildren(milestoneView(milestone, items[0]));
+    if (entering) {
+      elements.stageItems.classList.remove('is-entering');
+      void elements.stageItems.offsetWidth;
+      elements.stageItems.classList.add('is-entering');
+    }
+    return;
+  }
   const mode = renderCompareBar(items);
   elements.stageMessage.hidden = true;
   elements.stageEmpty.hidden = true;
@@ -797,6 +992,18 @@ elements.compareModes.addEventListener('click', (event) => {
   renderStage(true);
 });
 elements.stageItems.addEventListener('animationend', () => elements.stageItems.classList.remove('is-entering'));
+elements.milestoneViews.addEventListener('click', (event) => {
+  const button = event.target.closest('.segment');
+  if (!button || (button.dataset.view === state.milestoneView && !state.sweepWidth)) return;
+  state.milestoneView = button.dataset.view;
+  state.sweepWidth = '';
+  renderStage(true);
+});
+elements.milestonesOnly.addEventListener('change', () => {
+  state.milestonesOnly = elements.milestonesOnly.checked;
+  state.selected = [];
+  render();
+});
 elements.jumpDate.addEventListener('change', () => {
   const id = elements.jumpDate.value;
   if (!id) return;

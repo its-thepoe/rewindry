@@ -275,6 +275,35 @@ export type BackfillOptions = {
   last?: number;
 };
 
+export type HistoricalPreview = { previewUrl: string; identityPath: string; appId: string; sourceRoot: string; sourceDigest: () => string };
+
+// Runs `use` against one checkpoint's saved source served by an isolated, loopback-only Vite server in a temporary
+// copy (the same consent and isolation as backfill), then removes the copy. Used by `rewindry milestone add`.
+export async function withHistoricalPreview<T>(root: string, store: WorkspaceStore, checkpoint: Checkpoint,
+  use: (preview: HistoricalPreview) => Promise<T>): Promise<T> {
+  const canonicalRoot = realpathSync(root);
+  const config = currentPreviewConfig(canonicalRoot);
+  const appId = appIdFor(canonicalRoot, config);
+  const viteConfig = namedViteConfig(config.preview);
+  if (!checkpoint.files.length) throw new Error('Checkpoint has no saved source files and cannot be replayed.');
+  const temporaryRoot = mkdtempSync(join(safeTemporaryParent(canonicalRoot), `${checkpoint.id}-`));
+  let replay: ReplayServer | undefined;
+  try {
+    const files = materializeCheckpointSnapshot(temporaryRoot, checkpoint, store);
+    const sourceDigest = () => materializedDigest(temporaryRoot, files);
+    if (sourceDigest() !== checkpoint.digest) throw new Error(`Checkpoint materialization digest mismatch: ${checkpoint.id}`);
+    if (viteConfig.file && !existsSync(join(temporaryRoot, viteConfig.file)) && existsSync(join(canonicalRoot, viteConfig.file))) {
+      mkdirSync(dirname(join(temporaryRoot, viteConfig.file)), { recursive: true });
+      copyFileSync(join(canonicalRoot, viteConfig.file), join(temporaryRoot, viteConfig.file));
+    }
+    replay = await startHistoricalPreview(canonicalRoot, temporaryRoot, appId, viteConfig);
+    return await use({ previewUrl: replay.previewUrl, identityPath: BACKFILL_IDENTITY_PATH, appId, sourceRoot: temporaryRoot, sourceDigest });
+  } finally {
+    await replay?.close().catch(() => {});
+    rmSync(temporaryRoot, { recursive: true, force: true });
+  }
+}
+
 export async function runBackfill(
   root: string,
   io: BackfillIo,
