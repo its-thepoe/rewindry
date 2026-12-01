@@ -107,6 +107,34 @@ test('re-running an export is create-only, --since adds without shrinking the in
   } finally { cleanup(); }
 });
 
+test('only index.json and viewer/data.js change as history grows, so an --immutable copy of everything else never conflicts', () => {
+  const { root, out, store, cleanup } = seeded();
+  try {
+    const snapshotOf = () => new Map(files(out).map((path) => [path.slice(out.length + 1), createHash('sha256').update(readFileSync(path)).digest('hex')]));
+    exportArchive(root, store, out);
+    const first = snapshotOf();
+    assert.ok(first.has('rewindry-archive.json'));
+
+    // Same history, any time later: byte-identical, including the marker (its exportedAt is not refreshed).
+    exportArchive(root, store, out);
+    assert.deepEqual(snapshotOf(), first);
+
+    // New history: earlier files are untouched; only the two rebuilt files differ and new files appear.
+    writeFileSync(join(root, 'src', 'app.ts'), 'export const v = 4;');
+    store.snapshot('agent_turn', 'turn-4');
+    exportArchive(root, store, out);
+    const grown = snapshotOf();
+    const changed = [...first].filter(([path, digest]) => grown.get(path) !== digest).map(([path]) => path).sort();
+    assert.deepEqual(changed, ['index.json', 'viewer/data.js']);
+    assert.ok(grown.size > first.size, 'the new update adds its manifest');
+
+    // A damaged marker is replaced; a current one is never rewritten.
+    writeFileSync(join(out, 'rewindry-archive.json'), 'not json');
+    exportArchive(root, store, out);
+    assert.equal(JSON.parse(readFileSync(join(out, 'rewindry-archive.json'), 'utf8')).archiveVersion, 1);
+  } finally { cleanup(); }
+});
+
 test('--verify is the restore drill: it passes from the archive alone and names missing or corrupt images', async () => {
   const { root, out, store, cleanup } = seeded();
   try {

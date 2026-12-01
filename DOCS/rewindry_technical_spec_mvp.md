@@ -12,7 +12,7 @@
 - Proposed internal names, schema, durations and paths below are design decisions for implementation, **not assertions about a shipped product or guaranteed third-party capabilities**.
 - **Invariant:** one *completed, changed, recognised agent user turn* produces at most one visible checkpoint; no intermediate writes produce visible dots. Non-agent edits group after inactivity. Source-only checkpoints are valid.
 - **MVP is read-only:** do not implement restore, apply patch, revert, checkout, fork, historical execution, code-to-workspace copy, video export, accounts or cloud sync.
-- **Amendment (plan 004 phase 9, approved 1 Dec 2026):** `rewindry export` writes a plain-file archive (images, manifests, milestones, offline viewer) to a local folder; Rewindry itself never uploads. Copying that folder anywhere is the user's own action.
+- **Amendment (plan 004 phase 9, approved 1 Dec 2026):** `rewindry export` writes a plain-file archive (images, manifests, milestones, offline viewer) to a local folder; Rewindry itself never uploads. Copying that folder anywhere is the user's own action. The archive is built so the images (`blobs/`, named by SHA-256) can be copied with an immutable-copy flag, while `index.json` and `viewer/data.js` are rebuilt as history grows and `rewindry-archive.json` is written once and never rewritten.
 
 ## 1. Supported baseline and deliberate limitations
 
@@ -23,7 +23,7 @@
 | Frontend | React application using conventional Vite HTML entry | Frameworks with custom entry handling: standalone history viewer; no promise of overlay |
 | IDE/agent | Editor-neutral local file capture; boundary adapters tested separately for Cursor, Claude Code, Codex CLI | Unsupported editor, remote agent, unattached worktree: `Grouped edits`/not observed, not guaranteed one-per-prompt |
 | Storage | All **project-owned** data inside `<repo>/.rewindry/` | Only daemon binary, repo registrations, service logs and locks may live in user application-data directories |
-| Rendering | Up to 12 configured named route/component and viewport combinations per checkpoint; root page at 1280×800 when omitted. Plan 003 (branch): passive per-screen and per-component history at mobile/tablet/desktop, up to 36 frames per checkpoint | Named targets need an app-supplied deterministic route/state and optional stable CSS selector. Passive history learns states from developer clicks and attributes components only in React development builds; other frameworks get screen-level history. Historical variants only via explicit acknowledged backfill (§9) |
+| Rendering | Up to 12 configured named route/component and viewport combinations per checkpoint; root page at 1280×800 when omitted. Plan 003 (on `main`, source 0.1.6, unpublished): passive per-screen and per-component history at mobile/tablet/desktop, up to 36 frames per checkpoint | Named targets need an app-supplied deterministic route/state and optional stable CSS selector. Passive history learns states from developer clicks and attributes components only in React development builds; other frameworks get screen-level history. Historical variants only via explicit acknowledged backfill (§9) |
 | Git | Index locally reachable commits read-only | Missing commit objects/shallow history must be disclosed; Git history cannot recover uncommitted pre-install prompts |
 
 **Important interpretation:** `one turn = one iteration` is only promised for agent editions where *outer-turn start, completion and workspace identity can actually be correlated*. A completion-only event is useful but cannot, by itself, prevent premature manual-idle checkpoint creation. Agent capability must be measured and shown per installed edition.
@@ -353,7 +353,7 @@ CREATE TABLE events (
 - Images live content-addressed in `.rewindry/visuals/<sha256>.png`.
 - Older running runtimes refuse v3 stores, so a runtime upgrade must accompany the first v3 write. Imported Git commit records can use a separate `git_commits` table with all parent edges rather than forcing multiple parents into `checkpoints.parent_id`.
 
-**Implemented schema v4 (plan 004, `migration-004-capture-lanes.ts`, branch `plan-004-local-per-turn-capture`, unpublished):**
+**Implemented schema v4 (plan 004, `migration-004-capture-lanes.ts`, on `main` as source 0.1.7, unpublished; npm `latest` is 0.1.5):**
 - `screen_frames` is rebuilt (SQLite cannot change a CHECK in place) by the documented procedure: foreign keys off outside the transaction, copy, drop, rename, `foreign_key_check` before commit, foreign keys restored in `finally`. It adds the status `not_applicable`; `reason_code` (`selector_missing`, `click_path_failed`, `route_error`, `timeout`, `page_error`, `compiler_error`, `over_budget`, `storage_full`, `declared_not_applicable`, `other`); `profile_fingerprint` (the lane); `render_json`; `pixel_digest`; and `image_format` (`png` or `webp`, present exactly when there is an image). v3 rows get the fingerprint `v3:<profile id>`, format `png`, and reason codes mapped from their status.
 - `component_versions` gains `pixel_digest` and `image_format`. `ui_states` gains `declared_id` (unique when set).
 - New tables: `capture_runs` (one row per capture attempt: mode live, replayed or milestone; outcome running, completed, preview_unavailable, source_moved or error; reason; counts); `milestones` (name, note, verdict explored/rejected/approved/shipped); and `milestone_frames` (per state, `profile` or `sweep` kind, label, status, image, render settings).
@@ -388,7 +388,7 @@ The browser screenshot is a **record of one finalised iteration**, not a recordi
 - The viewer and overlay provide accessible screen/component and viewport selectors for the current iteration. Selection is preserved through navigation; an unavailable variant is named as missing and is never replaced silently by a different image. The timeline remains one dot per source checkpoint.
 - Historical preview records with only `route`, `viewport` and `primary.png` remain readable as one default page/Desktop variant. Existing checkpoints are immutable and are not retroactively captured by normal operation.
 
-### Passive screen and component history (plan 003, branch)
+### Passive screen and component history (plan 003, on `main`, source 0.1.6, unpublished)
 
 **Learning:**
 - The Vite plugin always injects a serve-only recorder (`/__rewindry/recorder.js`, wrapped with the component collector). It injects the widget only when `preview.widget` is not `false`.
@@ -427,7 +427,7 @@ The browser screenshot is a **record of one finalised iteration**, not a recordi
 - Hover-only and typed-input states are not learned.
 - Only Chromium is verified.
 
-### Local per-turn capture (plan 004, branch, unpublished)
+### Local per-turn capture (plan 004, on `main` as source 0.1.7, unpublished)
 
 This supersedes parts of the plan 003 capture above.
 - **Every update is attempted and recorded.** Screen capture is queued after the legacy thumbnail job settles, whatever its outcome (not only after a successful thumbnail). Each attempt opens a `capture_runs` row before anything can fail, and finishes it as `completed` (with counts, including retired and not-applicable screens), `preview_unavailable` (dev server unreachable, stopped mid-run, or another app answering), `source_moved` or `error`. A runtime start marks runs left `running` for over 10 minutes as `error` ("Interrupted (daemon stopped)"). `status` summarises the last 7 days of live runs; `doctor` warns when the last 3 did not complete, or when updates in the last 24 h have no run.
@@ -529,7 +529,7 @@ A Vite dev server may run on a public/LAN interface. **Do not blindly proxy hist
 }
 ```
 
-**Implemented: `rewindry.capture.json` (plan 004, branch).** A checked-in, project-root file for settings that must match across machines; per-machine values (`preview.url`, `appId`, `route`, `widget`, `viteConfig`) stay in `.rewindry/config.json`. Version 1 keys: `schemaVersion` (required, `1`), `profiles` (1–6, the `preview.profiles` shape plus `userAgent`, a literal or `device:<Playwright device>`), `readiness` (`selector`, `timeoutMs` 500–20000, default 5000), `noise` (`freezeTime` ISO, `mask` up to 20 selectors), `screens` (up to 100: `id`, `route`, `selector`, `notApplicable` profile IDs, `fullPage`, `mask`), `notApplicable` (route rules), and `milestone` (`deviceScaleFactor` 1–3, default 2; `sweep` `from`/`to` 200–4096, `step` 10–1000, `height`, at most 40 widths). Unknown keys, duplicate screen IDs, routes not starting with a single `/`, unknown profile IDs and invalid times are refused. A broken file fails the capture run instead of falling back to other settings. It is included in checkpoints.
+**Implemented: `rewindry.capture.json` (plan 004, on `main`, source 0.1.7).** A checked-in, project-root file for settings that must match across machines; per-machine values (`preview.url`, `appId`, `route`, `widget`, `viteConfig`) stay in `.rewindry/config.json`. Version 1 keys: `schemaVersion` (required, `1`), `profiles` (1–6, the `preview.profiles` shape plus `userAgent`, a literal or `device:<Playwright device>`), `readiness` (`selector`, `timeoutMs` 500–20000, default 5000), `noise` (`freezeTime` ISO, `mask` up to 20 selectors), `screens` (up to 100: `id`, `route`, `selector`, `notApplicable` profile IDs, `fullPage`, `mask`), `notApplicable` (route rules), and `milestone` (`deviceScaleFactor` 1–3, default 2; `sweep` `from`/`to` 200–4096, `step` 10–1000, `height`, at most 40 widths). Unknown keys, duplicate screen IDs, routes not starting with a single `/`, unknown profile IDs and invalid times are refused. A broken file fails the capture run instead of falling back to other settings. It is included in checkpoints.
 
 Schema defaults are a starting point; do not claim glob patterns cover every secret. Treat rules as a best-effort barrier plus an explicit warning when files might contain credentials. User-config changes must be validated and versioned. Only user-owned project configuration and history live inside `.rewindry/`.
 

@@ -93,13 +93,16 @@ node dist/cli.js milestone list
 
 ```sh
 node dist/cli.js export --out ~/rewindry-archives/my-app
-rclone copy --immutable ~/rewindry-archives/my-app r2:my-bucket/my-app
+rclone copy --immutable ~/rewindry-archives/my-app r2:my-bucket/my-app --include "/blobs/**"
+rclone copy ~/rewindry-archives/my-app r2:my-bucket/my-app --exclude "/blobs/**"
 node dist/cli.js export --verify ~/rewindry-archives/my-app
 ```
 
+The images go first and with `--immutable`: each file is named by its hash, so it never changes, and the copy fails loudly if one ever does. The second command copies the small files: `index.json` and `viewer/data.js` are rebuilt whenever history grows, so `--immutable` would refuse them on the next export. Running images first means no manifest ever points at an image that has not arrived yet.
+
 - The folder holds every screenshot and crop once, named by its SHA-256 hash, plus one JSON file per update, your milestones, and a viewer (`viewer/index.html`) that opens offline with no server.
 - Images and metadata only. The export lists which files each update changed, never their contents.
-- Re-running only adds what is new, so the same copy command can run after every export. `--since 2026-11-01` exports only newer updates.
+- Re-running only adds what is new: existing images, update files and `rewindry-archive.json` are never rewritten, so the same two copy commands can run after every export. `--since 2026-11-01` exports only newer updates.
 - `--verify` checks every image against its hash, on the folder alone. Run it on a fresh download of your bucket to prove the copy is restorable.
 - **Rewindry never uploads anything.** You run the copy, with your own tool and credentials. Keep the bucket private: screenshots can show personal data.
 - The folder can't be inside your project's source tree (it would end up in your checkpoints); anywhere else, or under `.rewindry/`, is fine.

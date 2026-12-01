@@ -8,7 +8,8 @@ import { changedFiles } from './ui-capture.ts';
 
 // `rewindry export` writes a plain-file archive of the visual history to a local folder: content-addressed images,
 // one JSON manifest per checkpoint, milestones, and an offline viewer. Rewindry itself never uploads; the user
-// copies the folder to storage they own (for example `rclone copy --immutable`). Images and metadata only: changed
+// copies the folder to storage they own (images with `rclone copy --immutable`, the small index files without it:
+// `index.json` and `viewer/data.js` are rebuilt as history grows). Images and metadata only: changed
 // paths are listed, never source contents, and nothing from sign-in state is ever read.
 
 export const ARCHIVE_VERSION = 1;
@@ -36,6 +37,19 @@ function writeIfChanged(path: string, text: string): boolean {
   if (existsSync(path) && readFileSync(path, 'utf8') === text) return false;
   writeAtomic(path, text);
   return true;
+}
+
+// `rewindry-archive.json` is written once and never touched again, so a copy tool run with `--immutable` never sees
+// it change. `exportedAt` and `rewindryVersion` therefore describe the export that first created the folder.
+// Only `index.json` and `viewer/data.js` (and the manifests of newly exported updates) change as history grows.
+function writeArchiveMarker(target: string, workspace: string | null): void {
+  const path = join(target, 'rewindry-archive.json');
+  if (existsSync(path)) {
+    try {
+      if ((JSON.parse(readFileSync(path, 'utf8')) as { archiveVersion?: unknown }).archiveVersion === ARCHIVE_VERSION) return;
+    } catch { /* unreadable marker: replace it below */ }
+  }
+  writeAtomic(path, `${JSON.stringify({ archiveVersion: ARCHIVE_VERSION, workspace, exportedAt: new Date().toISOString(), rewindryVersion: rewindryVersion() }, null, 2)}\n`);
 }
 
 function rewindryVersion(): string {
@@ -150,9 +164,7 @@ export function exportArchive(root: string, store: WorkspaceStore, out: string, 
       ? readdirSync(join(target, 'milestones')).filter((name) => name.endsWith('.json')).map((name) => name.slice(0, -5)).sort() : [],
   };
   writeIfChanged(join(target, 'index.json'), `${JSON.stringify(index, null, 2)}\n`);
-  writeAtomic(join(target, 'rewindry-archive.json'), `${JSON.stringify({
-    archiveVersion: ARCHIVE_VERSION, workspace: all.at(-1)?.checkoutId ?? null, exportedAt: new Date().toISOString(), rewindryVersion: rewindryVersion(),
-  }, null, 2)}\n`);
+  writeArchiveMarker(target, all.at(-1)?.checkoutId ?? null);
   writeArchiveViewer(target);
   return summary;
 }
@@ -259,7 +271,10 @@ export async function runExport(root: string, args: string[], io: ExportIo, stor
     io.out(`Exported ${summary.checkpoints} checkpoints and ${summary.milestones} milestones to ${resolve(out)}.`);
     io.out(`Images: ${summary.blobsWritten} written (${summary.bytesWritten} bytes), ${summary.blobsKept} already there. Manifests: ${summary.manifestsWritten} written.`);
     io.out(`Open ${join(resolve(out), 'viewer', 'index.html')} to browse it offline. Rewindry does not upload anything: copy this folder to storage you own,`);
-    io.out('for example: rclone copy --immutable <dir> r2:my-bucket/<project>. Keep the bucket private; screenshots can show personal data.');
+    io.out('Copy images with --immutable (they never change), then the small index and manifests without it, for example:');
+    io.out('  rclone copy --immutable <dir> r2:my-bucket/<project> --include "/blobs/**"');
+    io.out('  rclone copy <dir> r2:my-bucket/<project> --exclude "/blobs/**"');
+    io.out('Keep the bucket private; screenshots can show personal data.');
     return 0;
   } catch (error) {
     io.error(`Export failed: ${error instanceof Error ? error.message : String(error)}`);

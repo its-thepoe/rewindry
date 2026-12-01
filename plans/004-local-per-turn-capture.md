@@ -848,7 +848,7 @@ Rules:
 - **Never** export source files, `storageState` or anything under `.rewindry/auth/`. The export holds images and metadata only. Changed **paths** are listed, but not their contents.
 - Write each file to a temporary name, then rename it. Skip blobs that already exist with the right digest. Re-running with no new history writes only `index.json` and `rewindry-archive.json`.
 - `rewindry export --verify <dir>` re-hashes every blob that a manifest references and reports missing or corrupt ones. This is the guide's "restore drill".
-- The README gets a short section, "Keeping a copy off your machine", with an example `rclone copy --immutable <dir> r2:my-bucket/<project>`. Say clearly that the user runs this, that the bucket should be private, and that screenshots may contain personal data.
+- The README gets a short section, "Keeping a copy off your machine", with two example commands: `rclone copy --immutable <dir> r2:my-bucket/<project> --include "/blobs/**"` for the hash-named images, then `rclone copy <dir> r2:my-bucket/<project> --exclude "/blobs/**"` for the small files that change as history grows (`index.json`, `viewer/data.js`; `rewindry-archive.json` is written once). Say clearly that the user runs this, that the bucket should be private, and that screenshots may contain personal data.
 
 ### Tests
 

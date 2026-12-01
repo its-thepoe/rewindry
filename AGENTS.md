@@ -5,5 +5,5 @@
 - Preserve the existing deleted root documentation and untracked `DOCS/` state unless explicitly asked to change it.
 - Keep review read-only. Never add source restore/apply endpoints, remote history sync, or a claim that a source digest reproduces dynamic browser state.
 - Use Node 26 for the observed local build. Run `npm ci`, `npm run typecheck`, `npm test`, `npm run test:e2e`, and `npm run build` as appropriate. Browser E2E requires Playwright Chromium.
-- Build the CLI with `npm run build`, then use `node dist/cli.js setup --dry-run` to inspect changes. Do not publish or claim `npx rewindry@latest` while `package.json` is private and release gates are open.
+- Build the CLI with `npm run build`, then use `node dist/cli.js setup --dry-run` to inspect changes. Do not publish a new version or claim `npx rewindry@latest` has the `main` features while release gates are open (npm `latest` is `0.1.5`; source on `main` is `0.1.7`, unpublished; `package.json` is no longer marked private).
 - Add a versioned, idempotent migration for any SQLite schema change. Test migration from the previous schema and failure rollback.
