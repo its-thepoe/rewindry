@@ -8,6 +8,14 @@ import { TurnManager, type AgentEvent, type Clock } from './turn-manager.ts';
 import { captureUiHistory, type FrameRenderer, type UiCaptureSummary } from './ui-capture.ts';
 
 const STALE_CAPTURE_RUN_MS = 10 * 60_000;
+const SOURCE_MOVED = /source moved/i;
+// After a mid-edit screenshot failure, wait for the same quiet window as grouped edits, then try again.
+const UI_RETRY_LIMIT = 3;
+
+const systemClock: Clock = {
+  setTimeout: (callback, delay) => setTimeout(callback, delay),
+  clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+};
 
 type PreviewSettings = {
   url: string; appId: string; route?: string; targets?: unknown; profiles?: unknown; capturePage?: PageCapture;
@@ -25,8 +33,12 @@ export class RewindryRuntime {
   readonly uiCaptureResults = new Map<string, UiCaptureSummary | Error>();
   private readonly captureJobs = new Map<string, Promise<PreviewRecord>>();
   private uiQueue: Promise<void> = Promise.resolve();
+  private readonly uiRetryTimers = new Map<string, unknown>();
+  private readonly uiRetryAttempts = new Map<string, number>();
   private readonly root: string;
   private readonly previewOverride?: PreviewSettings;
+  private readonly clock: Clock;
+  private readonly manualQuietMs: number;
 
   constructor(root: string, options?: {
     clock?: Clock; manualQuietMs?: number; settleMs?: number; staleTurnMs?: number; rescanIntervalMs?: number;
@@ -35,6 +47,8 @@ export class RewindryRuntime {
     const canonicalRoot = realpathSync(root);
     this.root = canonicalRoot;
     this.previewOverride = options?.preview;
+    this.clock = options?.clock ?? systemClock;
+    this.manualQuietMs = options?.manualQuietMs ?? 15_000;
     this.workspaceId = createHash('sha256').update(canonicalRoot).digest('hex');
     this.store = new WorkspaceStore(canonicalRoot);
     this.store.initialize();
@@ -46,8 +60,8 @@ export class RewindryRuntime {
         return checkpoint;
       } },
       join(canonicalRoot, '.rewindry', 'journal', 'events.jsonl'),
-      options?.clock,
-      options?.manualQuietMs,
+      this.clock,
+      this.manualQuietMs,
       options?.settleMs,
       options?.staleTurnMs,
     );
@@ -63,6 +77,15 @@ export class RewindryRuntime {
     if (this.store.list().length === 0) this.store.snapshot('baseline');
     else if (this.store.list().at(-1)?.digest !== this.store.currentDigest()) this.turns.onWrite();
     await this.observer.start();
+    // Catch up after a restart when the latest update failed for a transient reason (wrong port, mid-edit).
+    const preview = this.currentPreview();
+    const latest = this.store.list().at(-1);
+    if (preview && latest && !this.hasCapturedScreens(latest.id)) {
+      const lastRun = this.store.listCaptureRuns().filter((run) => run.checkpointId === latest.id).at(-1);
+      if (lastRun && (lastRun.outcome === 'source_moved' || lastRun.outcome === 'preview_unavailable')) {
+        void this.queueUiHistory(latest, preview);
+      }
+    }
   }
 
   ingest(event: AgentEvent): boolean {
@@ -97,18 +120,51 @@ export class RewindryRuntime {
   // One background browser at a time: per-screen captures for successive updates run in order.
   private queueUiHistory(checkpoint: Checkpoint, preview: PreviewSettings): Promise<void> {
     const run = this.uiQueue.then(async () => {
+      // Re-read config each attempt so a fixed preview port is picked up without restarting the daemon.
+      const live = this.currentPreview() ?? preview;
       try {
         this.uiCaptureResults.set(checkpoint.id, await captureUiHistory(this.root, this.store, checkpoint, {
-          previewUrl: preview.url, appId: preview.appId, route: preview.route, profiles: preview.profiles, renderer: preview.uiRenderer,
+          previewUrl: live.url, appId: live.appId, route: live.route, profiles: live.profiles, renderer: live.uiRenderer,
         }));
+        this.clearUiRetry(checkpoint.id);
       } catch (error) {
         const failure = error instanceof Error ? error : new Error(String(error));
         this.uiCaptureResults.set(checkpoint.id, failure);
         console.warn(`Rewindry screen history capture failed: ${failure.message}`);
+        if (SOURCE_MOVED.test(failure.message)) this.scheduleUiRetry(checkpoint, live);
       }
     });
     this.uiQueue = run;
     return run;
+  }
+
+  private hasCapturedScreens(checkpointId: string): boolean {
+    return this.store.listAllScreenFrames().some((frame) => frame.checkpointId === checkpointId && frame.status === 'captured');
+  }
+
+  private clearUiRetry(checkpointId: string): void {
+    const timer = this.uiRetryTimers.get(checkpointId);
+    if (timer !== undefined) this.clock.clearTimeout(timer);
+    this.uiRetryTimers.delete(checkpointId);
+    this.uiRetryAttempts.delete(checkpointId);
+  }
+
+  // If screenshots failed because you were still saving files, try again after the quiet window — no manual capture.
+  private scheduleUiRetry(checkpoint: Checkpoint, preview: PreviewSettings): void {
+    const attempts = this.uiRetryAttempts.get(checkpoint.id) ?? 0;
+    if (attempts >= UI_RETRY_LIMIT || this.hasCapturedScreens(checkpoint.id)) return;
+    this.clearUiRetry(checkpoint.id);
+    this.uiRetryAttempts.set(checkpoint.id, attempts + 1);
+    this.uiRetryTimers.set(checkpoint.id, this.clock.setTimeout(() => {
+      this.uiRetryTimers.delete(checkpoint.id);
+      // Tree moved on to a newer update: that update gets its own capture. Don't chase the old one.
+      if (this.store.currentDigest() !== checkpoint.digest || this.hasCapturedScreens(checkpoint.id)) {
+        this.uiRetryAttempts.delete(checkpoint.id);
+        return;
+      }
+      const live = this.currentPreview() ?? preview;
+      void this.queueUiHistory(checkpoint, live);
+    }, this.manualQuietMs));
   }
 
   private currentPreview(): PreviewSettings | undefined {
@@ -135,6 +191,8 @@ export class RewindryRuntime {
   }
 
   async close(): Promise<void> {
+    for (const timer of this.uiRetryTimers.values()) this.clock.clearTimeout(timer);
+    this.uiRetryTimers.clear();
     await this.observer.close();
     this.turns.close();
     await Promise.allSettled(this.captureJobs.values());

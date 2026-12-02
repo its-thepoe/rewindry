@@ -252,3 +252,60 @@ test('a failed thumbnail no longer skips screen history, and every screen attemp
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('source-moved screen capture retries automatically after the quiet window', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-retry-'));
+  mkdirSync(join(root, 'src'));
+  writeFileSync(join(root, 'src', 'app.ts'), 'baseline');
+  let generation = 1;
+  const server = createServer((_request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ appId: 'fixture', serverId: 'server', generation, readiness: 'idle' }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+
+  let renders = 0;
+  const renderer: FrameRenderer = {
+    async render() {
+      renders += 1;
+      if (renders === 1) {
+        generation += 1; // Mid-capture edit: first attempt must fail as source moved.
+        return { status: 'captured', png: encodePng({ width: 4, height: 2, data: Buffer.alloc(32, 1) }), components: [] };
+      }
+      return { status: 'captured', png: encodePng({ width: 4, height: 2, data: Buffer.alloc(32, 2) }), components: [] };
+    },
+    async close() {},
+  };
+  const runtime = new RewindryRuntime(root, {
+    manualQuietMs: 80, settleMs: 50, rescanIntervalMs: 100,
+    preview: {
+      url: `http://127.0.0.1:${address.port}/`, appId: 'fixture',
+      capturePage: async () => encodePng({ width: 4, height: 2, data: Buffer.alloc(32, 9) }),
+      uiRenderer: renderer, profiles: [{ id: 'mobile', width: 4, height: 2 }],
+    },
+  });
+  try {
+    await runtime.start();
+    writeFileSync(join(root, 'src', 'app.ts'), 'side-sheet-v2');
+    const checkpoint = runtime.store.snapshot('unattributed_group')!;
+    await runtime.queueCapture(checkpoint);
+    await runtime.uiHistoryIdle();
+    const first = runtime.uiCaptureResults.get(checkpoint.id);
+    assert.ok(first instanceof Error);
+    assert.match(first.message, /source moved/i);
+    assert.equal(runtime.store.listAllScreenFrames().filter((frame) => frame.checkpointId === checkpoint.id).length, 0);
+
+    await until(() => {
+      const result = runtime.uiCaptureResults.get(checkpoint.id);
+      return !!result && !(result instanceof Error) && result.captured >= 1;
+    }, 'automatic screen retry after quiet window');
+    assert.equal(renders, 2);
+    assert.ok(runtime.store.listAllScreenFrames().some((frame) => frame.checkpointId === checkpoint.id && frame.status === 'captured'));
+  } finally {
+    await runtime.close();
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
