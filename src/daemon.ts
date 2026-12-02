@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { resolveCaptureSettings } from './capture-config.ts';
 import { screenHistoryStatus } from './coverage.ts';
+import { configuredPreview, listRegisteredPreviewServers, multiplePreviewWarning, previewCandidates } from './preview-servers.ts';
 import { RewindryRuntime } from './runtime.ts';
 import { MAX_MESSAGE_BYTES, daemonSocketPath, queryDaemon, userDataDir, type DaemonStatus, type Request, type Response } from './daemon-client.ts';
 export { daemonSocketPath, queryDaemon, sendHookEvent, userDataDir, type DaemonStatus } from './daemon-client.ts';
@@ -13,14 +14,8 @@ const MAX_CONNECTIONS = 32;
 
 
 export function previewConfigured(root: string): boolean {
-  const path = join(root, '.rewindry', 'config.json');
-  if (!existsSync(path)) return false;
-  try {
-    const config = JSON.parse(readFileSync(path, 'utf8')) as { preview?: { url?: unknown; appId?: unknown } };
-    if (typeof config.preview?.url !== 'string' || typeof config.preview.appId !== 'string' || !config.preview.appId) return false;
-    const url = new URL(config.preview.url);
-    return url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
-  } catch { return false; }
+  if (configuredPreview(root)) return true;
+  return previewCandidates(root).length > 0 || listRegisteredPreviewServers(root).length > 0;
 }
 
 // Screen capture reads these settings on every run; doctor reports problems before a run fails on them.
@@ -30,11 +25,15 @@ export function captureSettingsWarnings(root: string): string[] {
     const config = JSON.parse(readFileSync(join(root, '.rewindry', 'config.json'), 'utf8')) as { preview?: { profiles?: unknown } };
     localProfiles = config.preview?.profiles;
   } catch { /* no local config: only the shared file and defaults apply */ }
+  const warnings: string[] = [];
+  const multi = multiplePreviewWarning(root);
+  if (multi) warnings.push(multi);
   try {
-    return resolveCaptureSettings(root, localProfiles).warnings;
+    warnings.push(...resolveCaptureSettings(root, localProfiles).warnings);
   } catch (error) {
-    return [`Screen capture settings are invalid: ${error instanceof Error ? error.message : String(error)}`];
+    warnings.push(`Screen capture settings are invalid: ${error instanceof Error ? error.message : String(error)}`);
   }
+  return warnings;
 }
 
 export class LocalDaemon {

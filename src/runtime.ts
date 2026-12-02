@@ -5,7 +5,8 @@ import { captureCheckpoint, type PageCapture, type PreviewRecord } from './captu
 import { WorkspaceObserver } from './observer.ts';
 import { WorkspaceStore, type Checkpoint } from './store.ts';
 import { TurnManager, type AgentEvent, type Clock } from './turn-manager.ts';
-import { captureUiHistory, type FrameRenderer, type UiCaptureSummary } from './ui-capture.ts';
+import { captureUiHistory, PreviewUnavailableError, type FrameRenderer, type UiCaptureSummary } from './ui-capture.ts';
+import { resolveLivePreview } from './preview-servers.ts';
 
 const STALE_CAPTURE_RUN_MS = 10 * 60_000;
 const SOURCE_MOVED = /source moved/i;
@@ -97,17 +98,19 @@ export class RewindryRuntime {
     if (!preview) return null;
     const pending = this.captureJobs.get(checkpoint.id);
     if (pending) return pending;
-    const job = captureCheckpoint(this.root, this.store, checkpoint, {
-      previewUrl: preview.url,
-      appId: preview.appId,
-      route: preview.route,
-      targets: preview.targets,
-      capturePage: preview.capturePage,
-      retrySourceOnly,
-    }).then((record) => {
+    const job = (async () => {
+      const live = await this.livePreview(preview);
+      const record = await captureCheckpoint(this.root, this.store, checkpoint, {
+        previewUrl: live.url,
+        appId: live.appId,
+        route: live.route,
+        targets: live.targets,
+        capturePage: live.capturePage,
+        retrySourceOnly,
+      });
       this.captureResults.set(checkpoint.id, record);
       return record;
-    }).finally(() => {
+    })().finally(() => {
       this.captureJobs.delete(checkpoint.id);
       // Screens start once the thumbnail job settles (never in parallel against one dev server), whatever its outcome:
       // a failed or skipped thumbnail must not skip screen history. The source-only retry already had its screen run.
@@ -120,8 +123,8 @@ export class RewindryRuntime {
   // One background browser at a time: per-screen captures for successive updates run in order.
   private queueUiHistory(checkpoint: Checkpoint, preview: PreviewSettings): Promise<void> {
     const run = this.uiQueue.then(async () => {
-      // Re-read config each attempt so a fixed preview port is picked up without restarting the daemon.
-      const live = this.currentPreview() ?? preview;
+      // Pick any live registered preview (multiple Vites are fine); fall back to the queued settings.
+      const live = await this.livePreview(preview);
       try {
         this.uiCaptureResults.set(checkpoint.id, await captureUiHistory(this.root, this.store, checkpoint, {
           previewUrl: live.url, appId: live.appId, route: live.route, profiles: live.profiles, renderer: live.uiRenderer,
@@ -131,11 +134,21 @@ export class RewindryRuntime {
         const failure = error instanceof Error ? error : new Error(String(error));
         this.uiCaptureResults.set(checkpoint.id, failure);
         console.warn(`Rewindry screen history capture failed: ${failure.message}`);
-        if (SOURCE_MOVED.test(failure.message)) this.scheduleUiRetry(checkpoint, live);
+        if (SOURCE_MOVED.test(failure.message) || failure instanceof PreviewUnavailableError) {
+          this.scheduleUiRetry(checkpoint, live);
+        }
       }
     });
     this.uiQueue = run;
     return run;
+  }
+
+  // Config can point at a dead port while another Vite is up: probe config + every registered preview.
+  private async livePreview(preferred: PreviewSettings): Promise<PreviewSettings> {
+    if (this.previewOverride) return preferred;
+    const resolved = await resolveLivePreview(this.root, preferred.appId);
+    if (!resolved) return preferred;
+    return { ...preferred, url: resolved.url, appId: resolved.appId };
   }
 
   private hasCapturedScreens(checkpointId: string): boolean {
