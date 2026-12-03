@@ -351,6 +351,12 @@ test('live turns and one offline retry keep distinct historical screenshots', { 
       status: string; attempts: number;
     }, (record) => record.status === 'captured', 'automatic source-only retry');
     assert.equal(retried.attempts, 2);
+    // The offline update's screens failed with the dev server down; once it is back, the runtime retries them after the
+    // quiet window. Let that finish first: two pages loading one Vite while it recompiles a broken module (below)
+    // make Vite's error reporting racy, and the runtime never runs those two captures side by side.
+    await until(() => runtime!.uiCaptureResults.get(offline.id), (result) => !!result && !(result instanceof Error) && result.captured > 0,
+      'screens retried after the dev server came back');
+    await runtime.uiHistoryIdle();
 
     const beforeBrokenWrite = await (await fetch(`${previewUrl}__rewindry/preview`)).json() as { generation: number };
     writeFileSync(join(root, 'src', 'main.tsx'), 'export const broken = ;');

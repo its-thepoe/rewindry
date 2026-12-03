@@ -309,3 +309,63 @@ test('source-moved screen capture retries automatically after the quiet window',
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('closing while a capture is failing mid-edit leaves no retry behind to touch a removed project', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-ui-close-'));
+  mkdirSync(join(root, 'src'));
+  writeFileSync(join(root, 'src', 'app.ts'), 'baseline');
+  let generation = 1;
+  const server = createServer((_request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ appId: 'fixture', serverId: 'server', generation, readiness: 'idle' }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  let releaseRender: () => void = () => {};
+  let rendering: () => void = () => {};
+  const started = new Promise<void>((resolve) => { rendering = resolve; });
+  let renders = 0;
+  const renderer: FrameRenderer = {
+    async render() {
+      renders += 1;
+      rendering();
+      // Hold the render until close() has started, then move the source so the run fails as source moved.
+      await new Promise<void>((resolve) => { releaseRender = resolve; });
+      generation += 1;
+      return { status: 'captured', png: encodePng({ width: 4, height: 2, data: Buffer.alloc(32, 1) }), components: [] };
+    },
+    async close() {},
+  };
+  const runtime = new RewindryRuntime(root, {
+    manualQuietMs: 60, settleMs: 50, rescanIntervalMs: 100,
+    preview: {
+      url: `http://127.0.0.1:${address.port}/`, appId: 'fixture',
+      capturePage: async () => encodePng({ width: 4, height: 2, data: Buffer.alloc(32, 9) }),
+      uiRenderer: renderer, profiles: [{ id: 'mobile', width: 4, height: 2 }],
+    },
+  });
+  const uncaught: unknown[] = [];
+  const onUncaught = (error: unknown) => uncaught.push(error);
+  process.on('uncaughtException', onUncaught);
+  try {
+    await runtime.start();
+    writeFileSync(join(root, 'src', 'app.ts'), 'changed');
+    const checkpoint = runtime.store.snapshot('unattributed_group')!;
+    void runtime.queueCapture(checkpoint);
+    await started;
+    const closing = runtime.close();
+    releaseRender();
+    await closing;
+    assert.match(String(runtime.uiCaptureResults.get(checkpoint.id)), /source moved/i);
+    // The project disappears; any retry still scheduled would scan it after the quiet window.
+    rmSync(root, { recursive: true, force: true });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.deepEqual(uncaught, []);
+    assert.equal(renders, 1, 'no retry ran after close');
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

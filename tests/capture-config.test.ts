@@ -119,3 +119,21 @@ test('the lane fingerprint changes with anything that changes pixels, and not wi
   }
   assert.notEqual(profileFingerprint(desktop, 'full_page'), base);
 });
+
+test('doctor warns when a declared screen only repeats the landing page', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rewindry-capture-duplicate-'));
+  try {
+    mkdirSync(join(root, '.rewindry'));
+    writeFileSync(join(root, 'rewindry.capture.json'), JSON.stringify({ schemaVersion: 1, screens: [
+      { id: 'store', route: '/' },
+      { id: 'hero', route: '/', selector: '[data-hero]' },
+      { id: 'checkout', route: '/checkout' },
+    ] }));
+    assert.deepEqual(captureSettingsWarnings(root), [
+      'Screen "store" in rewindry.capture.json is the landing page (/) with no selector, so it is captured twice every update; remove it or give it a selector',
+    ]);
+    // A project whose landing page is elsewhere: "/" is then a screen of its own.
+    writeFileSync(join(root, '.rewindry', 'config.json'), JSON.stringify({ preview: { url: 'http://127.0.0.1:5173/', appId: 'x', route: '/?welcome=1' } }));
+    assert.deepEqual(captureSettingsWarnings(root), []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

@@ -21,15 +21,25 @@ export function previewConfigured(root: string): boolean {
 // Screen capture reads these settings on every run; doctor reports problems before a run fails on them.
 export function captureSettingsWarnings(root: string): string[] {
   let localProfiles: unknown;
+  let landingRoute = '/';
   try {
-    const config = JSON.parse(readFileSync(join(root, '.rewindry', 'config.json'), 'utf8')) as { preview?: { profiles?: unknown } };
+    const config = JSON.parse(readFileSync(join(root, '.rewindry', 'config.json'), 'utf8')) as { preview?: { profiles?: unknown; route?: unknown } };
     localProfiles = config.preview?.profiles;
+    if (typeof config.preview?.route === 'string') landingRoute = config.preview.route;
   } catch { /* no local config: only the shared file and defaults apply */ }
   const warnings: string[] = [];
   const multi = multiplePreviewWarning(root);
   if (multi) warnings.push(multi);
   try {
-    warnings.push(...resolveCaptureSettings(root, localProfiles).warnings);
+    const settings = resolveCaptureSettings(root, localProfiles);
+    warnings.push(...settings.warnings);
+    // The landing page is always captured. A declared screen that is the same page with nothing of its own (no
+    // selector, mask or full-page frame) renders it a second time at every breakpoint on every update.
+    for (const screen of settings.config?.screens ?? []) {
+      if (screen.route === landingRoute && !screen.selector && !screen.fullPage && !screen.mask.length && !screen.notApplicable.length) {
+        warnings.push(`Screen "${screen.id}" in rewindry.capture.json is the landing page (${landingRoute}) with no selector, so it is captured twice every update; remove it or give it a selector`);
+      }
+    }
   } catch (error) {
     warnings.push(`Screen capture settings are invalid: ${error instanceof Error ? error.message : String(error)}`);
   }

@@ -36,6 +36,8 @@ export class RewindryRuntime {
   private uiQueue: Promise<void> = Promise.resolve();
   private readonly uiRetryTimers = new Map<string, unknown>();
   private readonly uiRetryAttempts = new Map<string, number>();
+  // Set by close(): a capture still finishing must not schedule a retry against a store that is going away.
+  private closed = false;
   private readonly root: string;
   private readonly previewOverride?: PreviewSettings;
   private readonly clock: Clock;
@@ -165,18 +167,24 @@ export class RewindryRuntime {
   // If screenshots failed because you were still saving files, try again after the quiet window — no manual capture.
   private scheduleUiRetry(checkpoint: Checkpoint, preview: PreviewSettings): void {
     const attempts = this.uiRetryAttempts.get(checkpoint.id) ?? 0;
-    if (attempts >= UI_RETRY_LIMIT || this.hasCapturedScreens(checkpoint.id)) return;
+    if (this.closed || attempts >= UI_RETRY_LIMIT || this.hasCapturedScreens(checkpoint.id)) return;
     this.clearUiRetry(checkpoint.id);
     this.uiRetryAttempts.set(checkpoint.id, attempts + 1);
     this.uiRetryTimers.set(checkpoint.id, this.clock.setTimeout(() => {
       this.uiRetryTimers.delete(checkpoint.id);
-      // Tree moved on to a newer update: that update gets its own capture. Don't chase the old one.
-      if (this.store.currentDigest() !== checkpoint.digest || this.hasCapturedScreens(checkpoint.id)) {
-        this.uiRetryAttempts.delete(checkpoint.id);
-        return;
+      if (this.closed) return;
+      try {
+        // Tree moved on to a newer update: that update gets its own capture. Don't chase the old one.
+        if (this.store.currentDigest() !== checkpoint.digest || this.hasCapturedScreens(checkpoint.id)) {
+          this.uiRetryAttempts.delete(checkpoint.id);
+          return;
+        }
+        const live = this.currentPreview() ?? preview;
+        void this.queueUiHistory(checkpoint, live);
+      } catch (error) {
+        // A timer has no caller to report to; an unhandled throw here would take the daemon down.
+        console.warn(`Rewindry screen history retry skipped: ${error instanceof Error ? error.message : String(error)}`);
       }
-      const live = this.currentPreview() ?? preview;
-      void this.queueUiHistory(checkpoint, live);
     }, this.manualQuietMs));
   }
 
@@ -204,12 +212,18 @@ export class RewindryRuntime {
   }
 
   async close(): Promise<void> {
-    for (const timer of this.uiRetryTimers.values()) this.clock.clearTimeout(timer);
-    this.uiRetryTimers.clear();
+    this.closed = true;
+    const clearRetries = () => {
+      for (const timer of this.uiRetryTimers.values()) this.clock.clearTimeout(timer);
+      this.uiRetryTimers.clear();
+    };
+    clearRetries();
     await this.observer.close();
     this.turns.close();
     await Promise.allSettled(this.captureJobs.values());
     await this.uiQueue;
+    // A capture that was still running may have failed after the first clear; nothing may outlive close().
+    clearRetries();
   }
 
   // Resolves once every per-screen capture queued so far has finished.
